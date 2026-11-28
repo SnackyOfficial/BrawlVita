@@ -52,6 +52,14 @@ typedef struct bv_profile {
     short skinsel[96];    /* update 182: selected skin row per brawler row, -1 = default */
     int n_cards;          /* update 174: owned gadget / star power cards (cards table rows) */
     int cards[192];   /* update 188: 64 -> 192 (every gadget and star power, profile=max) */
+    int pass_premium;     /* update 191: Brawl Pass bought (client command 534) */
+    int road_claimed;     /* update 195: last claimed Trophy Road index (-2 = not known yet: set at the next start from the trophies) */
+    int app_ver;          /* update 196: release that last wrote this save (0 = v0.1 or older: no key; 2 = v0.2) */
+    int comp_v02;         /* update 196: v0.1 -> v0.2 update compensation (Mega Box): 0 none, 1 waiting in the inbox, 2 collected */
+    long comp_time;       /* update 196: unix time the compensation was granted (inbox entry age) */
+    int upd_read;         /* update 196: id of the newest 'new version' inbox entry the player has seen (0 = none) */
+    int n_pins;           /* update 190: owned pins (emotes.csv rows) */
+    short pins[384];
 } bv_profile;
 
 void bv_profile_default(bv_profile *p);                    /* a fresh account: brawler row 0 owned and selected, map row 7 */
@@ -59,6 +67,8 @@ int bv_profile_total_trophies(const bv_profile *p);
 bv_brawler *bv_profile_find(bv_profile *p, int row);       /* NULL if not owned */
 bv_brawler *bv_profile_unlock(bv_profile *p, int row);     /* owned afterwards (NULL only if the list is full or row < 0) */
 int bv_profile_own_card(bv_profile *p, int card_row);      /* update 174 */
+int bv_profile_own_pin(bv_profile *p, int pin_row);        /* update 190: 1 if newly owned or already owned */
+int bv_profile_has_pin(const bv_profile *p, int pin_row);
 /* Applies a battle result to the selected brawler: trophies change by `delta` (never below 0), best trophies follow, battles / wins count. */
 void bv_profile_battle(bv_profile *p, int delta, int won);
 /* update 117 (E7): v29 token pool, cap BV_TOKEN_CAP, +BV_TOKEN_STEP every BV_TOKEN_PERIOD s */

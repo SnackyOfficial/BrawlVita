@@ -104,6 +104,7 @@ void bvb_hook_default_options(bvb_options *o) {
     o->battle_draw = 0;
     o->battle_lose = -4;
     o->trophy_road_claimed = 1; /* default since update 92 (user, run 102) */
+    o->update_comp = 1;         /* update 196 */
     o->member_view = 1;      /* default since update 92 (user verified, update 86) */
     o->pass_claim_reply = 2; /* update 66: real rewards (run 63: the client accepted a 203 for its claim) */
     o->ack24125 = 1;
@@ -341,6 +342,7 @@ static char g_profile_tmp[96] = BV_DATA_DIR "/profile.tmp";
 #define PROFILE_PATH g_profile_path
 /* update 188 (v0.1): config profile=normal|modded|max. Each is its own save (profile_<name>.txt) and bot world (world_<name>.bin).
  * modded / max: gems, coins, star points and power points never run out (topped up at boot and before every save). */
+int bv_friendly_room, bv_friendly_val, bv_friendly_inc;   /* update 194 experiment */
 int bv_profile_mode;   /* 0 normal, 1 modded, 2 max */
 static void profile_topup(void) {
     if (bv_profile_mode < 1) return;
@@ -488,7 +490,7 @@ static void world_boot(void) {
         p.n_bots = bv_world_bots;
         p.n_clubs = 60;
         if (g_st.cfg.br_rar[1] < 0) {   /* rarities (also without box_drops) */
-            char *cards = read_text(BV_DATA_DIR "/assets/csv_logic/cards.csv");
+            char *cards = read_text(BV_GAME_DIR "/assets/csv_logic/cards.csv");
             if (cards) { bv_csv_rarities(cards, &g_st.cfg); free(cards); }
         }
         int cr, kr;
@@ -498,9 +500,9 @@ static void world_boot(void) {
             if (i == 0) p.br_rar[p.n_br] = 0;
             p.n_br++;
         }
-        p.n_badges = csv_rows(BV_DATA_DIR "/assets/csv_logic/alliance_badges.csv");
-        p.n_thumbs = csv_rows(BV_DATA_DIR "/assets/csv_logic/player_thumbnails.csv");
-        p.n_colors = csv_rows(BV_DATA_DIR "/assets/csv_logic/name_colors.csv");
+        p.n_badges = csv_rows(BV_GAME_DIR "/assets/csv_logic/alliance_badges.csv");
+        p.n_thumbs = csv_rows(BV_GAME_DIR "/assets/csv_logic/player_thumbnails.csv");
+        p.n_colors = csv_rows(BV_GAME_DIR "/assets/csv_logic/name_colors.csv");
         bw_create(g_world, &p, now ^ 0x5eed1234u, now);
         bv_log("world: NEW world %s: %d bots, %d clubs, %d brawlers, %d badges / %d thumbnails / %d name colours (first bot '%s', club '%s')", g_world_path,
                g_world->n_bots, g_world->n_clubs, g_world->n_br, p.n_badges, p.n_thumbs, p.n_colors, g_world->bots[0].name, g_world->clubs[0].name);
@@ -617,13 +619,13 @@ int bv_trophy_last_pub = -2;   /* update 133 (H5): copy for loader/main.c's trop
 /* update 101 (B10): power points needed from power level index p (0 = level 1) to the next level, v29 */
 static const int k_pp_cost[8] = {20, 30, 50, 80, 130, 210, 340, 550};
 static const bv_passdata *load_pass_tables(void) {
-    char *ms = read_text(BV_DATA_DIR "/assets/csv_logic/milestones.csv");
-    char *sk = read_text(BV_DATA_DIR "/assets/csv_logic/skins.csv");
+    char *ms = read_text(BV_GAME_DIR "/assets/csv_logic/milestones.csv");
+    char *sk = read_text(BV_GAME_DIR "/assets/csv_logic/skins.csv");
     int n = ms ? bv_pass_load_milestones(&g_pass, ms) : -2;
     g_trophy_last = ms ? bv_trophy_road_last(ms, g_opt.account_trophies) : -2;   /* update 91 (trophy road) */
     int ns = sk ? bv_pass_load_skins(&g_pass, sk) : -2;
     {   /* update 183: brawler names for Trophy Road brawler rewards */
-        char *ch = read_text(BV_DATA_DIR "/assets/csv_logic/characters.csv");
+        char *ch = read_text(BV_GAME_DIR "/assets/csv_logic/characters.csv");
         g_pass.n_brawlers = 0;
         if (ch) {
             char f[32][48];
@@ -634,8 +636,8 @@ static const bv_passdata *load_pass_tables(void) {
         }
     }
     {   /* update 184: which brawler each skin belongs to (skin_confs.csv Character) */
-        char *sc = read_text(BV_DATA_DIR "/assets/csv_logic/skin_confs.csv");
-        if (!sc) sc = read_text(BV_DATA_DIR "/assets/csv_client/skin_confs.csv");
+        char *sc = read_text(BV_GAME_DIR "/assets/csv_logic/skin_confs.csv");
+        if (!sc) sc = read_text(BV_GAME_DIR "/assets/csv_client/skin_confs.csv");
         int nm = sc ? bv_pass_load_skin_confs(&g_pass, sc) : -2;
         bv_log("shop: %d skins mapped to their brawler (skin_confs.csv)", nm);
         free(sc);
@@ -794,13 +796,26 @@ void bvb_hook_boot(void) {
             bv_log("profile: '%s' is a real account: test values from config.txt ignored (fresh start values)", bv_profile_slot);
         }
         char *txt = read_text(PROFILE_PATH);
+        if (!txt) {   /* update 189 (Reddit: pass resets sometimes): a save cut off between remove and rename leaves only the temp copy - use it */
+            txt = read_text(g_profile_tmp);
+            if (txt) { bv_log("profile: %s missing, recovered from the interrupted save %s", PROFILE_PATH, g_profile_tmp); sceIoRename(g_profile_tmp, PROFILE_PATH); }
+        }
         if (txt) {
             int bad = bv_profile_parse(&g_prof, txt);
             free(txt);
             bv_log("profile: loaded %s (%d unknown lines): gems %d, coins %d, %d skins, %d claimed tiers", PROFILE_PATH, bad, g_prof.gems, g_prof.coins,
                    g_prof.n_skins, g_prof.n_claimed);
+            /* update 196 (user: Mega Box 'Update Compensation' for players coming from v0.1): a save without app_ver was written by v0.1 (or an
+             * older build) -> the compensation waits in the inbox (offline_b.c inbox_build); every save is stamped app_ver=2 from now on */
+            if (g_prof.app_ver < 2) {
+                if (!g_prof.comp_v02 && g_opt.update_comp) { g_prof.comp_v02 = 1; g_prof.comp_time = (long)time(NULL); }
+                g_prof.app_ver = 2;
+                bv_log("profile: written by v0.1 -> stamped v0.2%s", g_prof.comp_v02 == 1 ? "; update compensation (Mega Box) in the inbox" : "");
+                profile_save();
+            }
         } else {
             bv_profile_default(&g_prof);
+            g_prof.app_ver = 2;   /* update 196: a new v0.2 save (no compensation) */
             g_prof.gems = g_opt.gems >= 0 ? g_opt.gems : 0;
             g_prof.coins = g_opt.coins >= 0 ? g_opt.coins : 0;
             profile_save();
@@ -816,7 +831,7 @@ void bvb_hook_boot(void) {
                 b->power = 9;                                 /* power 10 */
                 nb++;
             }
-            char *cd = read_text(BV_DATA_DIR "/assets/csv_logic/cards.csv"), *ch = read_text(BV_DATA_DIR "/assets/csv_logic/characters.csv");
+            char *cd = read_text(BV_GAME_DIR "/assets/csv_logic/cards.csv"), *ch = read_text(BV_GAME_DIR "/assets/csv_logic/characters.csv");
             if (cd && ch) {
                 bv_csv_cards(cd, ch, &g_st.cfg);
                 for (int r = 0; r < 96; r++)
@@ -843,18 +858,50 @@ void bvb_hook_boot(void) {
         g_st.cfg.coins = g_prof.coins;                                       /* coins (list-0 row 8) */
         if (g_opt.owned_skins >= 0) { g_st.cfg.own_skins = g_prof.skins; g_st.cfg.n_own_skins = g_prof.n_skins; } /* owned_skins=-1 still = all */
         g_st.cfg.own_cards = g_prof.cards; g_st.cfg.n_own_cards = g_prof.n_cards;   /* update 174 */
+        g_st.cfg.skin_sel = g_prof.skinsel;   /* update 197: selected skins -> HomeData +0x30 */
+        { extern int bv_friendly_room, bv_friendly_val, bv_friendly_inc; g_st.cfg.friendly_room = bv_friendly_room; g_st.cfg.friendly_val = bv_friendly_val; g_st.cfg.friendly_inc = bv_friendly_inc; }
+        if (g_prof.pass_premium) g_st.cfg.pass_premium = 1;   /* update 191: the pass bought in the game */
+        {   /* update 190 (user: pin packs must give pins): owned pins = the default battle pins + the profile's pins (profile=max: all).
+             * Rarity and defaults from the user's csv_logic/emotes.csv (named rows = the game's DataRef rows). */
+            char *em = read_text(BV_GAME_DIR "/assets/csv_logic/emotes.csv");
+            if (em) {
+                char f[16][48];
+                const char *q = em, *nx;
+                int k = csv_line(q, f, 16, &nx), c_rar = -1, c_def = -1, row = 0, ndef = 0;
+                for (int i = 0; i < k; i++) { if (!strcmp(f[i], "Rarity")) c_rar = i; if (!strcmp(f[i], "IsDefaultBattleEmote")) c_def = i; }
+                q = nx;
+                csv_line(q, f, 16, &nx);
+                q = nx;
+                memset(g_st.cfg.pin_owned, 0, sizeof g_st.cfg.pin_owned);
+                memset(g_st.cfg.pin_rarity, -1, sizeof g_st.cfg.pin_rarity);
+                while (*q && row < 512) {
+                    k = csv_line(q, f, 16, &nx);
+                    q = nx;
+                    if (!k || !f[0][0]) continue;
+                    g_st.cfg.pin_rarity[row] = (c_rar >= 0 && c_rar < k && f[c_rar][0]) ? (signed char)atoi(f[c_rar]) : -1;
+                    if (c_def >= 0 && c_def < k && (f[c_def][0] == 'T' || f[c_def][0] == 't')) { g_st.cfg.pin_owned[row] = 1; ndef++; }
+                    row++;
+                }
+                free(em);
+                for (int i = 0; i < g_prof.n_pins; i++) if (g_prof.pins[i] >= 0 && g_prof.pins[i] < 512) g_st.cfg.pin_owned[g_prof.pins[i]] = 1;
+                g_st.cfg.pins_known = row > 0;
+                g_st.cfg.pins_all = bv_profile_mode == 2;
+                bv_log("pins: %d in emotes.csv, %d default, %d in the profile%s", row, ndef, g_prof.n_pins, g_st.cfg.pins_all ? " (profile=max: all owned)" : "");
+            }
+        }
         g_st.cfg.offer_bought_mask = 0;
         for (int i = 0; i < BMSG_MAX_OFFERS; i++) if (bv_profile_is_bought(&g_prof, g_st.day, i)) g_st.cfg.offer_bought_mask |= 1 << i;
         g_st.cfg.pass_claimed_bits = g_opt.pass_claimed_bits;
         if (g_prof.selected_brawler > 0) g_st.cfg.brawler_row = g_prof.selected_brawler;
         if (g_prof.thumbnail >= 0) g_st.cfg.thumbnail_row = g_prof.thumbnail;   /* update 182 */
         if (g_prof.name_color >= 0) g_st.cfg.name_color_row = g_prof.name_color;
+        if (g_prof.name[0] && strcmp(g_prof.name, "Player")) g_st.cfg.player_name = g_prof.name;   /* update 189: the name the player chose */
         if (g_st.cfg.brawler_row >= 0 && g_st.cfg.brawler_row < 96 && g_prof.skinsel[g_st.cfg.brawler_row] >= 0) g_st.cfg.sel_skin_row = g_prof.skinsel[g_st.cfg.brawler_row];
         /* update 109 (E3 / E6) map_rotation=1: maps rotate every 4 h 48 min, from the user's locations.csv */
         g_st.cfg.upcoming_events = g_opt.upcoming_events;
         { extern int bv_maprot_all, bv_all_maps; bv_maprot_all = bv_all_maps; }   /* update 127 */
         if (g_opt.map_rotation) {
-            char *loc = read_text(BV_DATA_DIR "/assets/csv_logic/locations.csv");
+            char *loc = read_text(BV_GAME_DIR "/assets/csv_logic/locations.csv");
             long now = (long)time(NULL);
             int wday = (int)(((now - 8 * 3600) / 86400 + 4) % 7);
             long r = now / 17280;
@@ -878,6 +925,10 @@ void bvb_hook_boot(void) {
             const long period = 14400L * 6;
             int weekend = (wday == 6 || wday == 0);
             int n = 0;
+            /* update 189 (v0.2 fps measurement): bench_map=<Name> -> that map in the event of its mode (a rotating slot takes the mode) */
+            char bench_mode[48] = "";
+            int bench_row = g_opt.bench_map[0] ? bv_map_row_by_name(loc, g_opt.bench_map, bench_mode, sizeof bench_mode) : -1, bench_used = 0;
+            if (g_opt.bench_map[0]) bv_log("events: bench_map %s -> row %d mode %s", g_opt.bench_map, bench_row, bench_mode);
             (void)r;
             if (weekend && g_st.cfg.events > 0) {
                 int rows[64], idx = 0, left = 0, id = 0, nm = bv_maps_for_mode(loc, "Raid", rows, 64);
@@ -911,7 +962,9 @@ void bvb_hook_boot(void) {
                     g_st.cfg.next_map[n] = n2 > 0 ? rows2[(int)((((k + 1) + plan[i].slot * 3) % n2 + n2) % n2)] : -1;
                     g_st.cfg.next_id[n] = (int)(((k + 1) % 100000L) * 16 + plan[i].slot);
                 }
-                if (i == 0) g_st.cfg.map_row = rows[idx];   /* Gem Grab: the default selection */
+                /* bench: the Gem Grab card (selected by default) gets the map; the client takes the mode from the map row */
+                if (bench_row >= 0 && !bench_used && i == 0) { g_st.cfg.event_map[n] = bench_row; bench_used = 1; }
+                if (i == 0) g_st.cfg.map_row = g_st.cfg.event_map[n];   /* Gem Grab: the default selection */
                 bv_log("events: entry %d (slot %d, queue %d) %s map row %d of %d, rotation %ld, %d s left", n, plan[i].slot, plan[i].pos, mode, rows[idx], nm, k, left);
                 n++;
             }
@@ -1057,7 +1110,7 @@ void bvb_hook_boot(void) {
             extern int bv_box_drops;
             g_st.cfg.box_drops = bv_box_drops;
             memset(g_st.cfg.br_rar, -1, sizeof g_st.cfg.br_rar);
-            char *cards = bv_box_drops ? read_text(BV_DATA_DIR "/assets/csv_logic/cards.csv") : NULL;
+            char *cards = bv_box_drops ? read_text(BV_GAME_DIR "/assets/csv_logic/cards.csv") : NULL;
             if (cards) {
                 int found = bv_csv_rarities(cards, &g_st.cfg);
                 free(cards);
@@ -1066,8 +1119,8 @@ void bvb_hook_boot(void) {
             {   /* update 174: gadgets / star powers */
                 extern int bv_box_cards;
                 g_st.cfg.box_cards = bv_box_cards;
-                char *cd = bv_box_cards ? read_text(BV_DATA_DIR "/assets/csv_logic/cards.csv") : NULL;
-                char *ch = bv_box_cards ? read_text(BV_DATA_DIR "/assets/csv_logic/characters.csv") : NULL;
+                char *cd = bv_box_cards ? read_text(BV_GAME_DIR "/assets/csv_logic/cards.csv") : NULL;
+                char *ch = bv_box_cards ? read_text(BV_GAME_DIR "/assets/csv_logic/characters.csv") : NULL;
                 if (cd && ch) bv_log("boxes: gadget / star power cards of %d slots from cards.csv (box_cards=1)", bv_csv_cards(cd, ch, &g_st.cfg));
                 free(cd); free(ch);
             }
@@ -1218,10 +1271,14 @@ void bvb_hook_boot(void) {
     if (g_opt.trophy_road_claimed) {
         if (g_trophy_last < -1) load_pass_tables();
         {   /* update 144: the claimed counter follows the account's REAL trophies (config + battles, or a real account's brawlers), not the config value */
-            char *ms = read_text(BV_DATA_DIR "/assets/csv_logic/milestones.csv");
+            char *ms = read_text(BV_GAME_DIR "/assets/csv_logic/milestones.csv");
             if (ms) { g_trophy_last = bv_trophy_road_last(ms, g_st.cfg.account_trophies); free(ms); }
         }
-        if (g_trophy_last >= -1) g_st.cfg.exp_level = g_trophy_last + 2;
+        /* update 195 (user: Brock never became claimable): the claimed counter is the profile's last CLAIMED Trophy Road index; it starts at the
+         * index reached when the profile first meets this rule (old saves: nothing changes), then moves only when a road reward is claimed. */
+        if (g_trophy_last >= -1 && g_prof.road_claimed < -1) { g_prof.road_claimed = g_trophy_last; profile_save(); }
+        if (g_prof.road_claimed >= -1) g_st.cfg.exp_level = g_prof.road_claimed + 2;
+        else if (g_trophy_last >= -1) g_st.cfg.exp_level = g_trophy_last + 2;
         bv_trophy_last_pub = g_trophy_last;
         bv_log("trophy road: last reached index %d for %d trophies -> claimed counter %d (trophy_road_claimed=1)", g_trophy_last, g_opt.account_trophies, g_st.cfg.exp_level);
     }

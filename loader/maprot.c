@@ -77,6 +77,41 @@ int bv_maps_for_mode(const char *csv, const char *mode, int *rows, int max) {
     return n;
 }
 
+int bv_map_row_by_name(const char *csv, const char *name, char *mode, int mode_size) {
+    const char *s = csv;
+    char f[96];
+    int c_mode = -1, col = 0, more = 1;
+    if (!csv || !name || !name[0]) return -1;
+    while (*s && more) {
+        more = field(&s, f, sizeof f);
+        if (!strcmp(f, "GameMode")) c_mode = col;
+        col++;
+    }
+    next_line(&s);
+    if (c_mode < 0) return -1;
+    next_line(&s);
+    int row = 0;
+    while (*s) {
+        int c = 0, named = 0, hit = 0;
+        char m[48] = "";
+        more = 1;
+        while (more) {
+            more = field(&s, f, sizeof f);
+            if (c == 0 && f[0]) { named = 1; hit = !strcmp(f, name); }
+            if (c == c_mode) { strncpy(m, f, sizeof m - 1); m[sizeof m - 1] = 0; }
+            c++;
+        }
+        next_line(&s);
+        if (!named) continue;
+        if (hit) {
+            if (mode && mode_size > 0) { strncpy(mode, m, (size_t)mode_size - 1); mode[mode_size - 1] = 0; }
+            return row;
+        }
+        row++;
+    }
+    return -1;
+}
+
 long bv_queue_rotation(long now, int pos, int npos, long period, int *left) {
     if (npos < 1) npos = 1;
     if (period < 1) period = 1;

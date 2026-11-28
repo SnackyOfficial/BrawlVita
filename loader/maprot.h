@@ -5,6 +5,8 @@
 /* rows (0-based data rows of locations.csv) of enabled maps whose GameMode equals `mode`; -1 if the header is not understood */
 int bv_map_banner_ok(const char *icon); /* update 128 */
 int bv_maps_for_mode(const char *csv, const char *mode, int *rows, int max);
+/* update 189: table row (named rows only, as the game counts) of the map called name, its GameMode into mode; -1 if missing */
+int bv_map_row_by_name(const char *csv, const char *name, char *mode, int mode_size);
 /* rotation every 4 h 48 min: index into the slot's map list, seconds until the next map, a unique event id per rotation and slot */
 int bv_rotation(long now, int slot, int nmaps, int *map_index, int *seconds_left, int *event_id);
 

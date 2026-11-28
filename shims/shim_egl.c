@@ -219,6 +219,10 @@ static const struct { char c; uint8_t r[7]; } k_glyph[] = {
     {'M', {17, 27, 21, 21, 17, 17, 17}}, {'N', {17, 25, 21, 19, 17, 17, 17}}, {'O', {14, 17, 17, 17, 17, 17, 14}}, {'S', {15, 16, 16, 14, 1, 1, 30}},
     {'T', {31, 4, 4, 4, 4, 4, 4}}, {'K', {17, 18, 20, 24, 20, 18, 17}}, {'R', {30, 17, 17, 30, 20, 18, 17}}, {'U', {17, 17, 17, 17, 17, 17, 14}}, {'W', {17, 17, 17, 21, 21, 21, 10}}, {'P', {30, 17, 17, 30, 16, 16, 16}},
     {'1', {4, 12, 4, 4, 4, 4, 14}}, {'2', {14, 17, 1, 2, 4, 8, 31}}, {'-', {0, 0, 0, 14, 0, 0, 0}}, {'.', {0, 0, 0, 0, 0, 12, 12}},
+    /* update 189: digits + F for the fps counter */
+    {'0', {14, 17, 19, 21, 25, 17, 14}}, {'3', {31, 2, 4, 2, 1, 17, 14}}, {'4', {2, 6, 10, 18, 31, 2, 2}}, {'5', {31, 16, 30, 1, 1, 17, 14}},
+    {'6', {6, 8, 16, 30, 17, 17, 14}}, {'7', {31, 1, 2, 4, 8, 8, 8}}, {'8', {14, 17, 17, 14, 17, 17, 14}}, {'9', {14, 17, 17, 15, 1, 2, 12}},
+    {'F', {31, 16, 16, 30, 16, 16, 16}},
 };
 #define BV_NOTICE_TEXT "LOADING THE GAME - THIS TAKES ABOUT A MINUTE"
 /* update 170: the same notice from the first second, before vitaGL exists: a 960x544 32-bit framebuffer in CDRAM handed to sceDisplay.
@@ -284,6 +288,53 @@ static void boot_notice(void) {   /* update 181: drawn into every display buffer
     if (g_early_fb >= 0) { sceKernelFreeMemBlock(g_early_fb); g_early_fb = -1; }   /* vitaGL owns the display now */
     bv_log("boot notice shown (until the game's first frame)");
 }
+/* update 189 (v0.2): optional on-screen fps counter (fps_counter=1), top-left, drawn with scissored clears on the default framebuffer right
+ * before the swap; the game's GL state (framebuffer, viewport, scissor, clear colour, colour mask) is put back afterwards. */
+int bv_fps_counter;
+static unsigned g_fps_shown;
+static void fps_overlay(void) {
+    static uint64_t t_last;
+    static unsigned n;
+    uint64_t now = sceKernelGetProcessTimeWide();
+    n++;
+    if (!t_last) t_last = now;
+    if (now - t_last >= 1000000u) { g_fps_shown = (unsigned)(((uint64_t)n * 1000000u + (now - t_last) / 2) / (now - t_last)); n = 0; t_last = now; }
+    if (!bv_fps_counter || bv_egl_swaps < 30) return;
+    char txt[16];
+    snprintf(txt, sizeof txt, "%u FPS", g_fps_shown > 999 ? 999 : g_fps_shown);
+    GLint fb = 0, vp[4], sc[4];
+    GLfloat cc[4];
+    GLboolean cm[4], sc_on = glIsEnabled(GL_SCISSOR_TEST);
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    glGetIntegerv(GL_SCISSOR_BOX, sc);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, cc);
+    glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+    if (fb) glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, bv_gl_width, bv_gl_height);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glEnable(GL_SCISSOR_TEST);
+    int len = (int)strlen(txt), px = 2, cw = 6 * px, x0 = 8, y0 = bv_gl_height - 8 - 7 * px;
+    glClearColor(0.f, 0.f, 0.f, 1.f);
+    notice_rect(x0 - 4, y0 - 4, len * cw + 6, 7 * px + 8);
+    if (g_fps_shown >= 30) glClearColor(0.4f, 1.f, 0.4f, 1.f);
+    else if (g_fps_shown >= 20) glClearColor(1.f, 0.85f, 0.2f, 1.f);
+    else glClearColor(1.f, 0.35f, 0.3f, 1.f);
+    for (int i = 0; i < len; i++) {
+        const uint8_t *g = NULL;
+        for (unsigned k = 0; k < sizeof k_glyph / sizeof k_glyph[0]; k++) if (k_glyph[k].c == txt[i]) { g = k_glyph[k].r; break; }
+        if (!g) continue;
+        for (int row = 0; row < 7; row++)
+            for (int col = 0; col < 5; col++)
+                if (g[row] & (16 >> col)) notice_rect(x0 + i * cw + col * px, y0 + (6 - row) * px, px, px);
+    }
+    glClearColor(cc[0], cc[1], cc[2], cc[3]);
+    glScissor(sc[0], sc[1], sc[2], sc[3]);
+    if (!sc_on) glDisable(GL_SCISSOR_TEST);
+    glColorMask(cm[0], cm[1], cm[2], cm[3]);
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
+    if (fb) glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)fb);
+}
 extern int bv_thread_cores __attribute__((weak));
 static int w_eglSwapBuffers(void *dpy, void *surf) {
     (void)dpy; (void)surf;
@@ -307,6 +358,9 @@ static int w_eglSwapBuffers(void *dpy, void *surf) {
     if (bv_egl_swaps <= 3 || !(bv_egl_swaps & (bv_egl_swaps - 1))) bv_log("EGL: swap #%u", (unsigned)bv_egl_swaps);
     /* update 53: time inside the swap (vitaGL: GPU finish / vsync wait) vs the rest of the frame (game + our wrappers on the CPU): says whether a slow
      * battle is GPU- or CPU-bound. Shown on the status line as "frame:". */
+    { extern volatile SceUID bv_frame_thread; if (bv_frame_thread < 0) bv_frame_thread = sceKernelGetThreadId(); }
+    { extern void bv_gap_swap(int after); bv_gap_swap(0); }   /* update 189: gap_prof */
+    fps_overlay();   /* update 189 */
     uint64_t t0 = sceKernelGetProcessTimeWide();
     bv_gl_swap();
     if (bv_egl_swaps == 1 && bv_loading_notice) {
@@ -323,6 +377,7 @@ static int w_eglSwapBuffers(void *dpy, void *surf) {
             bv_log("boot notice: %d display buffers zeroed after the game's first frame (%d x %d)", nb, DISPLAY_STRIDE, DISPLAY_HEIGHT);
         }
     }
+    { extern void bv_gap_swap(int after); bv_gap_swap(1); }
     uint64_t t1 = sceKernelGetProcessTimeWide();
     static uint64_t last_end;
     __sync_fetch_and_add(&bv_st_swap_us, (uint32_t)(t1 - t0));

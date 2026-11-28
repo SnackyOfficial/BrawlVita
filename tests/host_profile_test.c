@@ -44,6 +44,16 @@ int main(void) {
           "round trip keeps every field");
     CHECK(bv_profile_find(&q, 0) && bv_profile_find(&q, 0)->best_trophies == 8 && bv_profile_find(&q, 4)->trophies == 10, "round trip keeps the brawlers");
 
+    {   /* update 196: release stamp, update compensation and the read new-version entry survive a save */
+        bv_profile u, v;
+        bv_profile_default(&u);
+        CHECK(u.app_ver == 0 && u.comp_v02 == 0 && u.upd_read == 0, "a v0.1 save (no keys) reads as app_ver 0, no compensation");
+        u.app_ver = 2; u.comp_v02 = 1; u.comp_time = 1795000000L; u.upd_read = 1300;
+        char ub[4096];
+        bv_profile_format(&u, ub, sizeof ub);
+        CHECK(bv_profile_parse(&v, ub) == 0 && v.app_ver == 2 && v.comp_v02 == 1 && v.comp_time == 1795000000L && v.upd_read == 1300,
+              "round trip keeps app_ver %d comp_v02 %d comp_time %ld upd_read %d", v.app_ver, v.comp_v02, v.comp_time, v.upd_read);
+    }
     char small[16];
     size_t r = bv_profile_format(&p, small, sizeof small);
     CHECK(r == need, "a buffer that is too small reports the size needed (%u)", (unsigned)r);

@@ -40,8 +40,8 @@
 #include "rawsys.h"
 #include "vita_mem.h"
 
-#define BV_BUILD "BrawlVita 0.1 beta"
-#define LIB_DIR BV_DATA_DIR "/lib"
+#define BV_BUILD "BrawlVita 0.2 beta"
+#define LIB_DIR BV_GAME_DIR "/lib"   /* game files stay in ux0:data/BrawlVita for the dev app too */
 #define EXPECTED_LIBG_SIZE 13256860u
 #define EXPECTED_LIBFMOD_SIZE 952092u
 
@@ -382,6 +382,124 @@ static int world_name_slot(uint32_t dd) {
     return -1;
 }
 typedef uint32_t (*bv_add_fn)(uint32_t, uint32_t, uint32_t, uint32_t, int, int, uint32_t, int, int);
+/* update 189 (v0.2 fps, run 239-244): MOVIE-CLIP TEXTURES. Scene materials can use an animated 2D clip as their texture
+ * ("sc/effects.sc#128,128,tex_sign_glow_red": neon signs, glow strips, arcade screens). The render prep updates and re-renders every one of them
+ * every frame (0x4ad5f8 walks the texture map and calls 0x1c0954(texture, dt)). the arcade Gem Grab map (11 such materials) ran at 5-6 fps; the same
+ * map with the canyon background 59-87 fps. mctex=0: original; mctex=1: each texture is drawn for its first 3 updates, then kept (frozen);
+ * mctex=N (2..60): drawn every Nth frame with the skipped time added, so the clips still move, slower to refresh. */
+int bv_mctex;
+static uint32_t g_mctex_orig;
+#define MCTEX_MAX 96
+static struct { uint32_t tex; uint32_t n; float dt; } g_mctex[MCTEX_MAX];
+static uint32_t g_mctex_skipped, g_mctex_drawn;
+void bv_mctex_update(uint32_t tex, uint32_t dt_bits) {
+    typedef void (*fn_t)(uint32_t, uint32_t);
+    int i = 0;
+    while (i < MCTEX_MAX && g_mctex[i].tex && g_mctex[i].tex != tex) i++;
+    if (i == MCTEX_MAX || !bv_mctex) { ((fn_t)(uintptr_t)g_mctex_orig)(tex, dt_bits); return; }   /* table full: keep the original */
+    if (!g_mctex[i].tex) { g_mctex[i].tex = tex; g_mctex[i].n = 0; g_mctex[i].dt = 0.f; }
+    float dt;
+    memcpy(&dt, &dt_bits, 4);
+    g_mctex[i].dt += dt;
+    uint32_t n = g_mctex[i].n++;
+    int draw = bv_mctex == 1 ? n < 3 : (n % (uint32_t)bv_mctex) == 0;
+    if (!draw) { g_mctex_skipped++; return; }
+    float acc = g_mctex[i].dt;
+    g_mctex[i].dt = 0.f;
+    uint32_t acc_bits;
+    memcpy(&acc_bits, &acc, 4);
+    g_mctex_drawn++;
+    ((fn_t)(uintptr_t)g_mctex_orig)(tex, acc_bits);
+    if (g_mctex_drawn <= 3 || !(g_mctex_drawn & (g_mctex_drawn - 1)))
+        bv_log("mctex: clip texture %08x drawn (#%u, %u skipped so far, %d textures known)", (unsigned)tex, (unsigned)g_mctex_drawn, (unsigned)g_mctex_skipped, i + 1);
+}
+extern volatile uint32_t bv_gap_base;
+/* update 189 (v0.2 fps work) fnprof=<hex>,<hex>,...: exact inclusive time of up to 24 libg functions on the game's frame thread. Each function's
+ * first word becomes `b stub`; the stub (near block +0xF400 + 52*i) calls bv_fn_enter(i, lr), which on the frame thread pushes (i, lr, t0) onto a
+ * shadow stack and hands back the exit stub (+0xFF00) as the new return address; then the two relocated prologue words run and it jumps to F+8.
+ * Only simple prologue words are relocated (push, vpush, add/sub rX,sp,#, mov rX,rY, str rX,[sp,#-N]!); other functions are refused.
+ * Other threads return straight to their caller. Development tool: off unless fnprof= is in config.txt. */
+#define FNP_MAX 24
+static uint32_t g_fnp_addr[FNP_MAX];
+static int g_fnp_n, g_fnp_on[FNP_MAX];
+static uint32_t g_fnp_us[FNP_MAX], g_fnp_calls[FNP_MAX];
+static struct { uint32_t lr, idx; uint64_t t0; } g_fnp_stack[128];
+static int g_fnp_sp;
+static uint32_t g_fnp_exit_stub;
+extern volatile SceUID bv_frame_thread;
+uint32_t bv_fn_enter(uint32_t idx, uint32_t lr) {
+    if (sceKernelGetThreadId() != bv_frame_thread || g_fnp_sp >= 128 || !g_fnp_exit_stub) return lr;
+    g_fnp_stack[g_fnp_sp].lr = lr;
+    g_fnp_stack[g_fnp_sp].idx = idx;
+    g_fnp_stack[g_fnp_sp].t0 = sceKernelGetProcessTimeWide();
+    g_fnp_sp++;
+    return g_fnp_exit_stub;
+}
+uint32_t bv_fn_exit(void) {
+    g_fnp_sp--;
+    uint32_t i = g_fnp_stack[g_fnp_sp].idx;
+    if (i < FNP_MAX) { g_fnp_us[i] += (uint32_t)(sceKernelGetProcessTimeWide() - g_fnp_stack[g_fnp_sp].t0); g_fnp_calls[i]++; }
+    return g_fnp_stack[g_fnp_sp].lr;
+}
+void bv_fnprof_report(void) {
+    if (!g_fnp_n) return;
+    char line[900];
+    int at = snprintf(line, sizeof line, "    fnprof (frame thread, inclusive ms/calls in the last second):");
+    for (int i = 0; i < g_fnp_n && at < (int)sizeof line - 24; i++) {
+        if (!g_fnp_on[i]) continue;
+        at += snprintf(line + at, sizeof line - (size_t)at, " %x:%u/%u", (unsigned)g_fnp_addr[i], (unsigned)(g_fnp_us[i] / 1000), (unsigned)g_fnp_calls[i]);
+        g_fnp_us[i] = g_fnp_calls[i] = 0;
+    }
+    bv_log("%s", line);
+}
+static int fnp_reloc_ok(uint32_t w) {
+    if ((w & 0xffff0000u) == 0xe92d0000u) return 1;                                   /* push {...} */
+    if ((w & 0xffbf0f00u) == 0xed2d0b00u) return 1;                                   /* vpush {d...} */
+    if (((w & 0xffff0000u) == 0xe28d0000u || (w & 0xffff0000u) == 0xe24d0000u) && ((w >> 12) & 15u) != 15u) return 1;   /* add/sub rX, sp, #imm */
+    if ((w & 0xffff0ff0u) == 0xe1a00000u && (w & 15u) != 15u && ((w >> 12) & 15u) != 15u) return 1;                     /* mov rX, rY */
+    if ((w & 0xffff0000u) == 0xe52d0000u && ((w >> 12) & 15u) != 15u) return 1;        /* str rX, [sp, #-N]! */
+    return 0;
+}
+/* update 189 (v0.2 fps, runs 239-248): THE CLIP-TEXTURE ATLAS PASS. Every frame the render prep (call at 0x5ece20) runs 0x2ffbcc(list, a, b):
+ * the records of `list` (begin/end at +0/+4, 0x18 bytes each: +0 object, +4/+8 tile position, +0x14 second-pass flag) are drawn into tiles of
+ * one render target (+0x10) through the 2D clip renderer - the animated scene textures ("sc/effects.sc#128,128,tex_..."). the arcade Gem Grab map's 12 cost
+ * ~180 ms per frame (5-6 fps); the same scene with static textures runs 57-62 fps. atlas_freeze=1: once the same record set has been drawn 3 times
+ * the pass is skipped (no bind, no clear) and the render target keeps the last picture - same colours, the clips stand still; a changed set is
+ * drawn again. atlas_freeze=N (2..60): drawn every Nth frame while the set is unchanged (slower animation). 0: original. */
+int bv_atlas_freeze;
+static uint32_t g_atlas_orig;
+static uint32_t g_atlas_hash, g_atlas_same, g_atlas_calls, g_atlas_skipped;
+void bv_atlas_pass(uint32_t list, uint32_t a, uint32_t b) {
+    typedef void (*fn_t)(uint32_t, uint32_t, uint32_t);
+    uint32_t beg = list ? *(volatile uint32_t *)(uintptr_t)list : 0, end = list ? *(volatile uint32_t *)(uintptr_t)(list + 4) : 0;
+    uint32_t n = (end > beg && end - beg < 0x18u * 512u) ? (end - beg) / 0x18u : 0, h = 2166136261u;
+    for (uint32_t i = 0; i < n; i++) {
+        volatile uint32_t *r = (volatile uint32_t *)(uintptr_t)(beg + i * 0x18u);
+        h = (h ^ r[0]) * 16777619u;
+        h = (h ^ r[1]) * 16777619u;
+        h = (h ^ r[2]) * 16777619u;
+    }
+    g_atlas_calls++;
+    if (g_atlas_calls <= 4 || !(g_atlas_calls & (g_atlas_calls - 1))) {
+        char info[200];
+        int at = 0;
+        for (uint32_t i = 0; i < n && i < 6 && at < (int)sizeof info - 40; i++) {
+            uint32_t o = *(volatile uint32_t *)(uintptr_t)(beg + i * 0x18u), sz = 0, vt = 0;
+            float w = 0.f, hh = 0.f;
+            if (o >= 0x81000000u && o < 0xc0000000u && !(o & 3)) {
+                vt = *(volatile uint32_t *)(uintptr_t)o - bv_gap_base;
+                sz = *(volatile uint32_t *)(uintptr_t)(o + 0xc8);
+                if (sz >= 0x81000000u && sz < 0xc0000000u && !(sz & 3)) { memcpy(&w, (const void *)(uintptr_t)(sz + 0xe4), 4); memcpy(&hh, (const void *)(uintptr_t)(sz + 0xe8), 4); }
+            }
+            at += snprintf(info + at, sizeof info - (size_t)at, " [vt libg+0x%x %gx%g]", (unsigned)vt, (double)w, (double)hh);
+        }
+        bv_log("atlas: pass #%u: %u records%s, set %08x, %u skipped so far", (unsigned)g_atlas_calls, (unsigned)n, info, (unsigned)h, (unsigned)g_atlas_skipped);
+    }
+    if (h != g_atlas_hash) { g_atlas_hash = h; g_atlas_same = 0; }
+    uint32_t k = g_atlas_same++;
+    if (bv_atlas_freeze && n && k >= 3 && (bv_atlas_freeze == 1 || (k % (uint32_t)bv_atlas_freeze) != 0)) { g_atlas_skipped++; return; }
+    ((fn_t)(uintptr_t)g_atlas_orig)(list, a, b);
+}
 uint32_t bv_add_player_wrap(uint32_t logic, uint32_t id, uint32_t hero, uint32_t loadout, int s0, int s1, uint32_t dd, int isbot, int skin) {
     int slot = isbot ? world_name_slot(dd) : -1;
     const bw_pick *pk = slot > 0 ? bvb_world_pick(slot) : NULL;
@@ -567,22 +685,32 @@ void bv_tv_tick(void) {
 /* update 165: zone profiler. push(label) / pop() are called in matched pairs (nesting <= 4) by the game thread; times are inclusive per label. */
 static int g_prof_zones;
 static SceUID g_zone_thread = -1;
-static struct { const char *label; uint64_t t0; } g_zstack[16];
-static int g_zdepth;
+#define ZSTACK 64   /* update 189: was 16 */
+static struct { const char *label; uint64_t t0; } g_zstack[ZSTACK];
+static int g_zdepth, g_zdepth_max;
 #define ZONE_MAX 48
 static struct { const char *label; uint32_t us, calls; } g_zone[ZONE_MAX];
 static int g_nzone;
 void bv_zone_push(const char *label) {
     SceUID me = sceKernelGetThreadId();
+    {   /* update 189: the frame thread (first swap) owns the zones; the depth restarts at every Game_update push (runs 239-248: in Gem Grab
+         * battles the render-prep zones were never recorded - a nesting leak or another thread pushing first) */
+        extern volatile SceUID bv_frame_thread;
+        static const char *gu;
+        if (bv_frame_thread >= 0) g_zone_thread = bv_frame_thread;
+        if (!gu && label && (uintptr_t)label >= 0x80000000u && (uintptr_t)label < 0xc0000000u && !strcmp(label, "Game_update")) gu = label;
+        if (label == gu && me == g_zone_thread) g_zdepth = 0;
+    }
     if (g_zone_thread < 0) g_zone_thread = me;
     if (me != g_zone_thread) return;
-    if (g_zdepth < 16) { g_zstack[g_zdepth].label = label; g_zstack[g_zdepth].t0 = sceKernelGetProcessTimeWide(); }
+    if (g_zdepth < ZSTACK) { g_zstack[g_zdepth].label = label; g_zstack[g_zdepth].t0 = sceKernelGetProcessTimeWide(); }
     g_zdepth++;
+    if (g_zdepth > g_zdepth_max) g_zdepth_max = g_zdepth;
 }
 void bv_zone_pop(void) {
     if (sceKernelGetThreadId() != g_zone_thread || g_zdepth <= 0) return;
     g_zdepth--;
-    if (g_zdepth >= 16) return;
+    if (g_zdepth >= ZSTACK) return;
     uint32_t dt = (uint32_t)(sceKernelGetProcessTimeWide() - g_zstack[g_zdepth].t0);
     const char *l = g_zstack[g_zdepth].label;
     int i = 0;
@@ -594,9 +722,10 @@ void bv_zone_pop(void) {
 /* called once a second from the status line (loader/gameapp.c): top 8 zones of the last second, then reset */
 void bv_zones_report(void) {
     if (!g_prof_zones || !g_nzone) return;
-    char line[512];
-    int at = snprintf(line, sizeof line, "    zones (ms in the last second, game thread):");
-    for (int k = 0; k < 8; k++) {
+    char line[1024];
+    int at = snprintf(line, sizeof line, "    zones (ms in the last second, game thread, deepest %d):", g_zdepth_max);
+    g_zdepth_max = 0;
+    for (int k = 0; k < 14; k++) {
         int best = -1;
         for (int i = 0; i < g_nzone; i++) if (g_zone[i].us && (best < 0 || g_zone[i].us > g_zone[best].us)) best = i;
         if (best < 0) break;
@@ -874,12 +1003,15 @@ static void read_config(void) {
     for (size_t i = 0; b && i < n;) {
         size_t e = i;
         while (e < n && b[e] != '\n' && b[e] != '\r') e++;
-        if (e - i > 8 && !memcmp(b + i, "profile=", 8)) { memcpy(txt + o, b + i, e - i); o += e - i; txt[o++] = '\n'; }
+        if ((e - i > 8 && !memcmp(b + i, "profile=", 8)) || (e - i > 9 && !memcmp(b + i, "graphics=", 9)) || (e - i > 12 && !memcmp(b + i, "fps_counter=", 12)) ||
+            (e - i > 13 && !memcmp(b + i, "update_check=", 13))) {   /* update 196 */
+            memcpy(txt + o, b + i, e - i); o += e - i; txt[o++] = '\n';   /* update 189: also graphics= and fps_counter= */
+        }
         i = e + 1;
     }
     txt[o] = 0;
     free(b);
-    bv_log("config: built-in settings + the profile line of config.txt (public build)");
+    bv_log("config: built-in settings + the profile / graphics / fps_counter lines of config.txt (public build)");
 #else
     if (!b) return;
     char *txt = (char *)malloc(n + 1);
@@ -1019,6 +1151,8 @@ static void read_config(void) {
             if (sscanf(line + 12, "%d,%d", &a, &b) >= 1) { g_opt.team_f0 = a; g_opt.team_f8 = b; }
             bv_log("config: team_fields=%d,%d (experiment: team +0 / +8 in 24124)", g_opt.team_f0, g_opt.team_f8);
         }
+        else if (sscanf(line, "update_comp=%d", &v) == 1) { g_opt.update_comp = v; bv_log("config: update_comp=%d (update 196: v0.1 -> v0.2 Mega Box compensation)", v); }
+        else if (sscanf(line, "update_check=%d", &v) == 1) { extern int bv_update_check; bv_update_check = v; bv_log("config: update_check=%d (update 196: new-version check on GitHub)", v); }
         else if (sscanf(line, "trophy_road_claimed=%d", &v) == 1) { g_opt.trophy_road_claimed = v; bv_log("config: trophy_road_claimed=%d (experiment: trophy road claimed up to the current trophies)", v); }
         else if (sscanf(line, "battle_end_msg=%d", &v) == 1) { g_opt.battle_end_msg = v; bv_log("config: battle_end_msg=%d (A6: 14110 gets the result screen 23456)", v); }
         else if (sscanf(line, "battle_trophies=%d", &v) == 1) { g_opt.battle_trophies = v; bv_log("config: battle_trophies=%d (A6: trophy changes kept)", v); }
@@ -1090,6 +1224,41 @@ static void read_config(void) {
         else if (!strncmp(line, "probes=", 7)) g_probe_n = bv_probe_parse(line + 7, g_probe_off, BV_PROBE_MAX);
         else if (sscanf(line, "local_battle=%d", &v) == 1) g_local_battle = v;
         else if (sscanf(line, "team_play_solo=%d", &v) == 1) g_team_play_solo = v;
+        else if (!strncmp(line, "fnprof=", 7)) {   /* update 189 */
+            const char *q = line + 7;
+            g_fnp_n = 0;
+            while (*q && g_fnp_n < FNP_MAX) {
+                char *e = NULL;
+                unsigned long a = strtoul(q, &e, 16);
+                if (e == q) break;
+                g_fnp_addr[g_fnp_n++] = (uint32_t)a;
+                q = e;
+                while (*q == ',' || *q == ' ') q++;
+            }
+            bv_log("config: fnprof= %d functions (update 189 profiler)", g_fnp_n);
+        }
+        else if (sscanf(line, "atlas_freeze=%d", &v) == 1) { bv_atlas_freeze = v < 0 ? 0 : v > 60 ? 60 : v; bv_log("config: atlas_freeze=%d (update 189: clip-texture atlas 0 = every frame, 1 = frozen, N = every Nth frame)", bv_atlas_freeze); }
+        else if (sscanf(line, "mctex=%d", &v) == 1) { bv_mctex = v < 0 ? 0 : v > 60 ? 60 : v; bv_log("config: mctex=%d (update 189: movie-clip textures 0 = every frame, 1 = frozen, N = every Nth frame)", bv_mctex); }
+        else if (sscanf(line, "gap_prof=%d", &v) == 1) { extern int bv_gap_prof; bv_gap_prof = v; bv_log("config: gap_prof=%d (update 189: frame-thread CPU by libg call site)", v); }
+        else if (!strncmp(line, "graphics=", 9)) {   /* update 189 (v0.2): performance (default) | quality */
+            extern int bv_graphics_perf;
+            bv_graphics_perf = strncmp(line + 9, "quality", 7) != 0;
+            bv_log("config: graphics=%s", bv_graphics_perf ? "performance (still clip textures where the installer baked them)" : "quality (animated clip textures)");
+        }
+        else if (!strncmp(line, "friendly_room=", 14)) {   /* update 194 experiment: N[,value[,inc]] */
+            extern int bv_friendly_room, bv_friendly_val, bv_friendly_inc;
+            int a = 0, b2 = 0, c2 = 0;
+            sscanf(line + 14, "%d,%d,%d", &a, &b2, &c2);
+            bv_friendly_room = a; bv_friendly_val = b2; bv_friendly_inc = c2;
+            bv_log("config: friendly_room=%d,%d,%d (update 194 experiment)", a, b2, c2);
+        }
+        else if (sscanf(line, "fcy_fullfbo=%d", &v) == 1) { extern int bv_fcy_fullfbo; bv_fcy_fullfbo = v; bv_log("config: fcy_fullfbo=%d (update 192)", v); }
+        else if (sscanf(line, "fps_counter=%d", &v) == 1) { extern int bv_fps_counter; bv_fps_counter = v; bv_log("config: fps_counter=%d (update 189)", v); }
+        else if (!strncmp(line, "bench_map=", 10)) {   /* update 189 */
+            snprintf(g_opt.bench_map, sizeof g_opt.bench_map, "%s", line + 10);
+            for (char *q = g_opt.bench_map; *q; q++) if (*q == '\r' || *q == '\n' || *q == ' ') { *q = 0; break; }
+            bv_log("config: bench_map=%s (v0.2 fps measurement)", g_opt.bench_map);
+        }
         else if (sscanf(line, "map_rotation=%d", &v) == 1) { g_opt.map_rotation = v; bv_log("config: map_rotation=%d (E3: maps rotate every 4h48m)", v); }
         else if (sscanf(line, "theme_fallback=%d", &v) == 1) { extern int bv_theme_fallback; bv_theme_fallback = v; }
         else if (!strncmp(line, "asset_alias=", 12)) {   /* update 174: asset_alias=<missing asset>,<stand-in asset> */
@@ -1289,6 +1458,7 @@ static void on_connect(void *ctx, uint16_t port) {
 static int worker(SceSize args, void *argp) {
     (void)args; (void)argp;
     bv_log("Brawl Vita %s (built %s %s)", BV_BUILD, __DATE__, __TIME__);
+    bv_log("data folder %s, game files %s", BV_DATA_DIR, BV_GAME_DIR);
     scePowerSetArmClockFrequency(444);
     scePowerSetBusClockFrequency(222);
     scePowerSetGpuClockFrequency(222);
@@ -1308,6 +1478,7 @@ static int worker(SceSize args, void *argp) {
 
     if (load_module(&g_fmod, "libfmod.so", EXPECTED_LIBFMOD_SIZE, 0, &ops)) return 1;
     if (load_module(&g_libg, "libg.so", EXPECTED_LIBG_SIZE, 1, &ops)) return 1;
+    { extern volatile uint32_t bv_gap_base; bv_gap_base = g_libg.load; }   /* update 189: gap_prof */
     bv_log("modules loaded: libfmod at 0x%08x, libg at 0x%08x; %u shim-less imports go to logging thunks", g_fmod.load, g_libg.load, g_unres.n);
 
     if (g_rawsys) {
@@ -1454,6 +1625,65 @@ static int worker(SceSize args, void *argp) {
                 }
                 g_add_player_orig = g_libg.load + 0x2c49d4u;
                 bv_log("gamefix: world_match: %d of 5 bot creation calls wrapped (%d words matched)", dc, ok);
+            } }
+            /* update 189: movie-clip textures (mctex=N): both per-frame texture-map walks call `bl 0x1c0954` (0x4ad61c in the render prep's
+             * map at +0x160, 0x2605fc in the battle world's map at +0x19c, run 245) -> one veneer at near block +0xF300 -> bv_mctex_update */
+            if (bv_mctex && near) {
+                static const uint32_t sites[2] = {0x4ad61cu, 0x2605fcu};
+                uint32_t vo = near_addr - g_libg.load + 0xF300u;
+                at_patch vp[2] = {{vo, 0, 0xe51ff004u, "veneer: ldr pc,[pc,#-4]"}, {vo + 4, 0, (uint32_t)(uintptr_t)bv_mctex_update, "veneer: -> bv_mctex_update"}};
+                int dv = bv_antitamper_apply(&g_libg, vp, 2), dc = 0;
+                g_mctex_orig = g_libg.load + 0x1c0954u;
+                for (int i = 0; dv == 2 && i < 2; i++) {
+                    uint32_t want = 0xeb000000u | (((0x1c0954u - (sites[i] + 8u)) >> 2) & 0xffffffu);
+                    int32_t rel = (int32_t)(vo - (sites[i] + 8u)) >> 2;
+                    at_patch cp = {sites[i], want, 0xeb000000u | ((uint32_t)rel & 0xffffffu), "clip textures: update via bv_mctex_update"};
+                    dc += bv_antitamper_apply(&g_libg, &cp, 1);
+                }
+                bv_log("gamefix: mctex=%d: clip texture updates %s (%d of 2 sites)", bv_mctex, dc == 2 ? "wrapped" : "NOT fully patched", dc);
+            }
+            /* update 189: fnprof (development profiler, see bv_fn_enter) */
+            if (g_fnp_n && near) {
+                uint32_t xo = near_addr - g_libg.load + 0xFF00u;
+                at_patch xs[7] = {{xo, 0, 0xe92d000fu, "fnprof exit: push {r0-r3}"}, {xo + 4, 0, 0xe59fc00cu, "fnprof exit: ldr r12,[pc,#12]"},
+                                  {xo + 8, 0, 0xe12fff3cu, "fnprof exit: blx r12"}, {xo + 12, 0, 0xe1a0c000u, "fnprof exit: mov r12,r0"},
+                                  {xo + 16, 0, 0xe8bd000fu, "fnprof exit: pop {r0-r3}"}, {xo + 20, 0, 0xe12fff1cu, "fnprof exit: bx r12"},
+                                  {xo + 24, 0, (uint32_t)(uintptr_t)bv_fn_exit, "fnprof exit: -> bv_fn_exit"}};
+                int ok = bv_antitamper_apply(&g_libg, xs, 7) == 7, nh = 0;
+                for (int i = 0; ok && i < g_fnp_n; i++) {
+                    uint32_t f = g_fnp_addr[i], so = near_addr - g_libg.load + 0xF400u + 52u * (uint32_t)i, w0 = 0, w1 = 0;
+                    if (f < 0x1000u || f >= 0x82e000u || (f & 3)) continue;
+                    memcpy(&w0, g_libg.host + f, 4);
+                    memcpy(&w1, g_libg.host + f + 4, 4);
+                    if (!fnp_reloc_ok(w0) || !fnp_reloc_ok(w1)) { bv_log("fnprof: libg+0x%x refused (prologue %08x %08x)", (unsigned)f, (unsigned)w0, (unsigned)w1); continue; }
+                    at_patch st[13] = {{so, 0, 0xe92d503fu, "fnprof stub: push"}, {so + 4, 0, 0xe3a00000u | (uint32_t)i, "fnprof stub: mov r0,#i"},
+                                       {so + 8, 0, 0xe1a0100eu, "fnprof stub: mov r1,lr"}, {so + 12, 0, 0xe59fc01cu, "fnprof stub: ldr r12"},
+                                       {so + 16, 0, 0xe12fff3cu, "fnprof stub: blx r12"}, {so + 20, 0, 0xe1a0e000u, "fnprof stub: mov lr,r0"},
+                                       {so + 24, 0, 0xe8bd103fu, "fnprof stub: pop"}, {so + 28, 0, 0xe28dd004u, "fnprof stub: add sp,#4"},
+                                       {so + 32, 0, w0, "fnprof stub: prologue 1"}, {so + 36, 0, w1, "fnprof stub: prologue 2"},
+                                       {so + 40, 0, 0xe51ff004u, "fnprof stub: ldr pc,[pc,#-4]"}, {so + 44, 0, g_libg.load + f + 8u, "fnprof stub: -> F+8"},
+                                       {so + 48, 0, (uint32_t)(uintptr_t)bv_fn_enter, "fnprof stub: bv_fn_enter"}};
+                    if (bv_antitamper_apply(&g_libg, st, 13) != 13) continue;
+                    at_patch e = {f, w0, 0xea000000u | (((so - (f + 8u)) >> 2) & 0xffffffu), "fnprof: function entry -> stub"};
+                    if (bv_antitamper_apply(&g_libg, &e, 1) == 1) { g_fnp_on[i] = 1; nh++; }
+                }
+                g_fnp_exit_stub = ok ? near_addr + 0xFF00u : 0;
+                bv_log("fnprof: %d of %d functions hooked", nh, g_fnp_n);
+            }
+            /* update 189: clip-texture atlas pass (atlas_freeze=N, also logs the pass with gap_prof=1): call 0x5ece20 `bl 0x2ffbcc` -> veneer +0xF310 */
+            { extern int bv_gap_prof; if ((bv_atlas_freeze || bv_gap_prof) && near) {
+                uint32_t vo = near_addr - g_libg.load + 0xF310u, site = 0x5ece20u;
+                uint32_t want = 0xeb000000u | (((0x2ffbccu - (site + 8u)) >> 2) & 0xffffffu), cur = 0;
+                memcpy(&cur, g_libg.host + site, 4);
+                int dc = 0;
+                if (cur == want) {
+                    at_patch vp[2] = {{vo, 0, 0xe51ff004u, "veneer: ldr pc,[pc,#-4]"}, {vo + 4, 0, (uint32_t)(uintptr_t)bv_atlas_pass, "veneer: -> bv_atlas_pass"}};
+                    g_atlas_orig = g_libg.load + 0x2ffbccu;
+                    int32_t rel = (int32_t)(vo - (site + 8u)) >> 2;
+                    at_patch cp = {site, want, 0xeb000000u | ((uint32_t)rel & 0xffffffu), "clip-texture atlas pass via bv_atlas_pass"};
+                    if (bv_antitamper_apply(&g_libg, vp, 2) == 2) dc = bv_antitamper_apply(&g_libg, &cp, 1);
+                }
+                bv_log("gamefix: atlas_freeze=%d: clip-texture atlas pass %s", bv_atlas_freeze, dc == 1 ? "wrapped (libg+0x5ece20)" : "NOT patched (word differs)");
             } }
             /* update 187 (user: tapping the home profile does nothing): the player card handler (0x6e3198) and other features first call 0x2e5674,
              * which refuses (toast TID_TEAM_FEATURE_BLOCKED_WHILE_READY) while the local team member's ready Bool (+1, decoder S_51d288) is set.
@@ -1755,6 +1985,7 @@ static int worker(SceSize args, void *argp) {
     bv_log("JNI_OnLoad returned 0x%x", ver);
     bv_log("natives registered by libg: %d", bv_jni_native_count());
     bv_log("MILESTONE m3 reached: libg loaded and JNI_OnLoad returned");
+    { extern void bv_update_start(void); bv_update_start(); }   /* update 196: new-version check (after every fixed-address mapping is done) */
     if (g_bringup > 0) {
         int r = bv_gameapp_run(g_bringup, g_run_seconds);
         if (r) {

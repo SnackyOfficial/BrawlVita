@@ -338,6 +338,28 @@ int main(int argc, char **argv) {
         bs_free(&all);
     }
 
+    /* 2i. update 196: one inbox entry (type 81) right after the home id LogicLong {Int 0, Int 1}: count 1, VInt 81 (0x91 0x01), Int id 1, Bool read 0,
+     * Int age 5, String "Hi", VInt sender 1, then the +0x2c VInt 0 */
+    {
+        bmsg_cfg c;
+        bmsg_default_cfg(&c);
+        c.player_name = "P";
+        bv_bs off, on;
+        bs_init(&off);
+        bs_init(&on);
+        bmsg_own_home_data(&off, &c, NULL);
+        c.n_notif = 1;
+        c.notif[0].id = 1; c.notif[0].read = 0; c.notif[0].age = 5; c.notif[0].sender = 1; c.notif[0].text = "Hi";
+        bmsg_own_home_data(&on, &c, NULL);
+        static const uint8_t nb[] = {0, 0, 0, 0, 0, 0, 0, 1, 1, 0x91, 0x01, 0, 0, 0, 1, 0, 0, 0, 0, 5, 0, 0, 0, 2, 'H', 'i', 1, 0};
+        int has = 0;
+        for (size_t i = 0; i + sizeof nb <= on.len; i++)
+            if (!memcmp(on.data + i, nb, sizeof nb)) has = 1;
+        CHECK(has, "inbox: one type 81 entry after the home id");
+        CHECK(on.len == off.len + 18, "inbox entry adds 18 bytes (type 81 is a 2-byte VInt) (%u -> %u)", (unsigned)off.len, (unsigned)on.len);
+        bs_free(&off);
+        bs_free(&on);
+    }
     /* 2h. update 38: Brawl Pass season entry and the packed flag byte. The four list counts follow the two strings (name, then null = Int -1). */
     {
         bmsg_cfg c;
@@ -591,6 +613,29 @@ int main(int argc, char **argv) {
         }
         int rows[64];
         CHECK(bmsg_owned_brawler_rows(&c, rows, 64) >= 1, "owned brawler rows");
+        {   /* update 200: owned gadget / star power cards are in list 0 AND list 6 (the list 0x68ad54 reads for the loadout) */
+            static const int cards[2] = {777, 778};
+            bmsg_cfg d = c;
+            d.own_cards = cards; d.n_own_cards = 2;
+            bv_bs h3, pat; bs_init(&h3); bs_init(&pat);
+            bmsg_own_home_data(&h3, &d, NULL);
+            bs_dataref(&pat, 23, 777); bs_vint(&pat, 1);
+            int hits = 0;
+            for (size_t i = 0; i + pat.len <= h3.len; i++) if (!memcmp(h3.data + i, pat.data, pat.len)) hits++;
+            CHECK(!h3.failed && hits == 2, "an owned gadget / star power card is in list 0 and list 6 (%d copies)", hits);
+            bs_free(&h3); bs_free(&pat);
+            /* both are gadgets of brawler row 3: the first is selected (count 2 in list 6), the second only owned */
+            d.gadget_card[3][0] = 777; d.gadget_card[3][1] = 778;
+            int got[2] = {0, 0};
+            for (int k = 0; k < 2; k++) {
+                bv_bs h4, p2; bs_init(&h4); bs_init(&p2);
+                bmsg_own_home_data(&h4, &d, NULL);
+                bs_dataref(&p2, 23, k ? 778 : 777); bs_vint(&p2, k ? 1 : 2);
+                for (size_t i = 0; i + p2.len <= h4.len; i++) if (!memcmp(h4.data + i, p2.data, p2.len)) got[k]++;
+                bs_free(&h4); bs_free(&p2);
+            }
+            CHECK(got[0] == 1 && got[1] == 2, "first gadget of a brawler selected (count 2) in list 6, second owned (%d / %d)", got[0], got[1]);
+        }
         bs_free(&h0); bs_free(&h1);
     }
 

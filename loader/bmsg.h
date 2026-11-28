@@ -19,7 +19,8 @@
 #define BMSG_MATCHMAKE_STATUS 20405
 #define BMSG_MATCHMAKE_CANCELLED 20406
 
-#define BMSG_MAX_OFFERS 31   /* update 184: special skins + skin catalogue; 184b: more offers a day (offer_bought_mask bits 0..30) */
+#define BMSG_MAX_NOTIF 4     /* update 196: inbox entries in 24101 */
+#define BMSG_MAX_OFFERS 31  /* update 184: special skins + skin catalogue; 184b: more offers a day (offer_bought_mask bits 0..30) */
 /* cycle 5: one generated shop offer (single item). type = OfferType (4 skin: row = skins row; 8 power points: row = brawler row) */
 typedef struct bmsg_offer { int type, amount, row, kind, price, old_price, promo; const char *title; int bonus; } bmsg_offer;   /* update 184: bonus != 0 = a Mega Box item before the skin (special offer; 184b: was 100 coins) */ /* title: record +0x34 (update 101) */ /* promo = +0x2c (big special-offer tile; never for skins) */
 
@@ -65,6 +66,7 @@ typedef struct bmsg_cfg {
     unsigned char br_has[96];
     int team_m10, team_m14, team_m18, team_m1c; /* cycle 5 team_member=A,B,C,D: member +0x10 (trophies, run 77) / +0x14 / +0x18 / +0x1c (0,0,1,3 = original) */
     int team_f0, team_f8; /* cycle 5 E1 experiment team_fields=A,B: team +0 / +8 in 24124 (1,1 = the original bytes) */
+    int friendly_room, friendly_val, friendly_inc; /* update 194 experiment: entries / value / +i of the team int list +0x30 (friendly room) */
     int home_on_14109;
     int profile_reply;  /* update 114 (G5): answer 14113 with 24113 (config profile_reply, default 0) */
     int n_limits, limits[13]; /* update 115 (E7): config limits= overrides the 13 'limits' VInts of 24101 (n_limits 0 = defaults) */
@@ -78,6 +80,10 @@ typedef struct bmsg_cfg {
     int box_cards;         /* update 174: gadgets / star powers from boxes */
     short gadget_card[96][2], sp_card[96][2];   /* update 174: card rows per brawler (-1 none), from cards.csv */
     const int *own_cards; int n_own_cards;      /* update 174: owned gadget / star power card rows (profile) */
+    /* update 190 (user: pin packs must give pins): owned pins. pins_known = 0 keeps the old behaviour (every emotes.csv row owned) */
+    int pins_known, pins_all;
+    unsigned char pin_owned[512];
+    signed char pin_rarity[512];                /* emotes.csv Rarity (0 common, 1 rare, 2 epic, 4 / -1 special: never in packs) */
     int new_event_tokens, ev_unclaimed[8]; /* update 131 (E4): tokens per new event; per entry 1 = not paid yet (entry +0x10 experiment) */
     int tok_cfg[4]; /* update 116 (E7): config object +0xa8 / +0xac (key bar maximum) / +0xb0 / +0xb4 (config token_cfg=a,b,c,d; default 0) */
     int home_a4, home_a8; /* update 114 (E7): home fields +0xa4 / +0xa8 after the shop offers (key bar candidates; config home_tokens=A,B) */
@@ -111,6 +117,12 @@ typedef struct bmsg_cfg {
     unsigned pass_bits[2][4];         /* [0] free (type 9), [1] premium (type 10) of pass_season */
     int owned_skins;                  /* update 61: entries of the owned-skins list home +0x3c (-1 = all of table 29 as the mod; 0 = only default skins) */
     int avatar_tail[12];              /* update 57: the 12 avatar VInts after the 8 commodity lists (the mod: 0,0,0,1,0,0,0,0,0,0,0,2) */
+    /* update 196: inbox entries (LogicClientHome +0x14, decode 0x534f2c; factory 0x3dc314 types 71..94). Type 81 = a text message: base decode
+     * 0x46aea8 {Int id +4, Bool read +8, Int seconds ago +0xc, String text +0x10}, then VInt +0x28 (1 = system sender, entry builder 0x474288).
+     * The inbox (hamburger menu -> button_inbox) sends command 528 {id, 0} for an unread type 81 entry by itself (0x51ac50). */
+    int n_notif;
+    const short *skin_sel; /* update 197: selected skin row per characters row (profile skinsel[96], -1 = default) -> HomeData +0x30 */
+    struct { int id, read, age, sender; const char *text; } notif[BMSG_MAX_NOTIF];
 } bmsg_cfg;
 /* update 144 (req. 24): quests sent with quests=3 (2 daily + season ones) and the seed of quest k (same value the builder rolls type / mode from;
  * it changes only when the quest itself refreshes: daily = 08:00 UTC day, season = Tue/Thu batch) */
@@ -216,6 +228,12 @@ typedef struct bmsg_box_item {
 int bmsg_parse_offer_buy(const void *body, size_t len);
 /* update 65: client command 517 = Brawl Pass reward claim (4 fields, run 60: 9, 0, 2, 0); 1 = parsed */
 int bmsg_parse_pass_claim(const void *body, size_t len, int f[4]);
+/* update 191: first command of a 14102: its id, then its first own VInt (*a) and the byte after it (*b, a Bool); -1 if none */
+int bmsg_parse_cmd_head(const void *body, size_t len, int *a, int *b);
+/* update 191: a box offer -> number of boxes, their box type and the first box's seed (0 = not a box offer) */
+int bmsg_offer_boxes(int index, const bmsg_cfg *c, int *box_type, uint32_t *seed0);
+/* update 191: one 203 with several delivery units (one per box, opened one after another) */
+void bmsg_box_delivery_units(bv_bs *s, const int *unit_types, const bmsg_box_item (*items)[BMSG_BOX_MAX], const int *counts, int nunits);
 /* update 64: what the offer at `index` (home +0x9c, as built by bmsg_own_home_data) delivers; returns the number of items (0 = unknown index) */
 int bmsg_offer_items(int index, const bmsg_cfg *c, bmsg_box_item *out);
 /* update 64: delivery unit type of a box (the 3D model id: sc3d/bbox_10 Brawl Box, 11 Big Box, 12 Mega Box) for the client's boxType */

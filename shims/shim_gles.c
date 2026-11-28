@@ -15,6 +15,7 @@
 
 #include "../gfx/etc1.h"
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 
@@ -480,7 +481,46 @@ static void flip_drawn(unsigned fb) {
     if (k <= 10 || !(k & (k - 1))) bv_log("fbo flip #%u: framebuffer %u area %d,%d %dx%d flipped vertically (swap %u)", (unsigned)k, fb, x, y, w, h, (unsigned)bv_egl_swaps);
 }
 
+/* update 189 (gap_prof=1): who binds framebuffers on the frame thread (clip-texture redraws render into FBOs). Chains of the first 5 libg return
+ * addresses found on the stack, counted per second; the top 4 chains are printed with the gaps line. */
+extern int bv_gap_prof;
+extern volatile uint32_t bv_gap_base;
+extern volatile SceUID bv_frame_thread;
+#define FBS_N 64
+static struct { uint32_t c[5]; uint32_t n; } g_fbs[FBS_N];
+static void fbo_site_note(void) {
+    if (!bv_gap_prof || !bv_gap_base || sceKernelGetThreadId() != bv_frame_thread) return;
+    uint32_t c[5] = {0};
+    int n = 0;
+    volatile uint32_t *sp = (volatile uint32_t *)__builtin_frame_address(0);
+    for (int i = 0; i < 512 && n < 5; i++) {
+        uint32_t v = sp[i], off = v - bv_gap_base;
+        if (off < 0x1000u || off >= 0x82e000u || (v & 3)) continue;
+        uint32_t ins = *(volatile uint32_t *)(uintptr_t)(v - 4);
+        if ((ins & 0x0f000000u) != 0x0b000000u && (ins & 0x0ffffff0u) != 0x012fff30u) continue;
+        off -= 4;
+        int dup = 0;
+        for (int k = 0; k < n; k++) if (c[k] == off) dup = 1;
+        if (!dup) c[n++] = off;
+    }
+    for (int i = 0; i < FBS_N; i++) {
+        if (!g_fbs[i].n) { memcpy(g_fbs[i].c, c, sizeof c); g_fbs[i].n = 1; return; }
+        if (!memcmp(g_fbs[i].c, c, sizeof c)) { g_fbs[i].n++; return; }
+    }
+}
+void bv_fbo_sites_report(void) {
+    for (int k = 0; k < 4; k++) {
+        int best = -1;
+        for (int i = 0; i < FBS_N; i++) if (g_fbs[i].n && (best < 0 || g_fbs[i].n > g_fbs[best].n)) best = i;
+        if (best < 0) break;
+        bv_log("    fbo binds (frame thread): %u x chain %x %x %x %x %x", (unsigned)g_fbs[best].n, (unsigned)g_fbs[best].c[0], (unsigned)g_fbs[best].c[1],
+               (unsigned)g_fbs[best].c[2], (unsigned)g_fbs[best].c[3], (unsigned)g_fbs[best].c[4]);
+        g_fbs[best].n = 0;
+    }
+    memset(g_fbs, 0, sizeof g_fbs);
+}
 static void w_glBindFramebuffer(GLenum t, GLuint fb) {
+    if (fb) fbo_site_note();
     unsigned prev = fbo_current();
     if (prev && prev != fb) flip_drawn(prev);
     if (fbo_log_ok()) bv_log("glBindFramebuffer(0x%x, %u)%s", (unsigned)t, (unsigned)fb, fb && !fbo_has_color(fb) ? "  [no colour attachment yet]" : "");
@@ -719,7 +759,76 @@ static int skip_marked_prog(const char *what) {
     if (k <= 5 || !(k & (k - 1))) bv_log("%s skipped: program %u is marked by skip_prog (#%u)", what, (unsigned)g_cur_prog, (unsigned)k);
     return 1;
 }
+
+/* update 189 (v0.2 fps work) gap_prof=1: a poor man's CPU profile of the game's frame thread. Every draw call charges the time since the
+ * previous GL draw (= game CPU work + state calls in between) to the libg return addresses found on the stack (a rough call chain, up to 8
+ * distinct sites, inclusive time). Printed once a second, top 14 sites. The swap closes a frame: the gap before it goes to the swap's chain. */
+int bv_gap_prof;
+volatile uint32_t bv_gap_base;          /* libg load address (loader/main.c) */
+volatile SceUID bv_frame_thread = -1;   /* set at the first eglSwapBuffers */
+#define GAP_TAB 1024
+static struct { uint32_t site, us, n; } g_gap[GAP_TAB];
+static uint64_t g_gap_last;
+static uint32_t g_gap_lost;
+static uint32_t g_buf_n, g_buf_kb, g_buf_us;   /* frame-thread glBufferData / glBufferSubData in the last second */
+static void gap_charge(uint32_t site, uint32_t us) {
+    uint32_t h = (site * 2654435761u) >> 22;
+    for (int k = 0; k < 16; k++) {
+        uint32_t i = (h + (uint32_t)k) & (GAP_TAB - 1);
+        if (g_gap[i].site == site || !g_gap[i].site) { g_gap[i].site = site; g_gap[i].us += us; g_gap[i].n++; return; }
+    }
+    g_gap_lost += us;
+}
+static __attribute__((noinline)) void gap_hit(void) {
+    if (!bv_gap_prof || !bv_gap_base || sceKernelGetThreadId() != bv_frame_thread) return;
+    uint64_t now = sceKernelGetProcessTimeWide();
+    if (g_gap_last) {
+        uint32_t d = (uint32_t)(now - g_gap_last), chain[8];
+        int n = 0;
+        volatile uint32_t *sp = (volatile uint32_t *)__builtin_frame_address(0);
+        for (int i = 0; i < 768 && n < 8; i++) {
+            uint32_t v = sp[i], off = v - bv_gap_base;
+            if (off < 0x1000u || off >= 0x82e000u || (v & 3)) continue;
+            uint32_t ins = *(volatile uint32_t *)(uintptr_t)(v - 4);
+            if ((ins & 0x0f000000u) != 0x0b000000u && (ins & 0x0ffffff0u) != 0x012fff30u) continue;   /* bl / blx reg before it */
+            off -= 4;
+            int dup = 0;
+            for (int k = 0; k < n; k++) if (chain[k] == off) dup = 1;
+            if (!dup) chain[n++] = off;
+        }
+        if (!n) gap_charge(1, d);
+        for (int k = 0; k < n; k++) gap_charge(chain[k], d);
+    }
+}
+static void gap_end(void) {
+    if (bv_gap_prof && sceKernelGetThreadId() == bv_frame_thread) g_gap_last = sceKernelGetProcessTimeWide();
+}
+void bv_gap_swap(int after) {   /* shim_egl.c: before the swap charge the last gap, after it restart the clock */
+    if (!after) gap_hit();
+    else gap_end();
+}
+void bv_gap_report(void) {
+    if (!bv_gap_prof) return;
+    char line[700];
+    int at = snprintf(line, sizeof line, "    gaps (frame thread, ms in the last second, inclusive by libg call site):");
+    for (int k = 0; k < 14; k++) {
+        int best = -1;
+        for (int i = 0; i < GAP_TAB; i++) if (g_gap[i].us && (best < 0 || g_gap[i].us > g_gap[best].us)) best = i;
+        if (best < 0) break;
+        at += snprintf(line + at, at < (int)sizeof line ? sizeof line - (size_t)at : 0, " %x:%u/%u", (unsigned)g_gap[best].site,
+                       (unsigned)(g_gap[best].us / 1000), (unsigned)g_gap[best].n);
+        g_gap[best].us = 0;
+        if (at >= (int)sizeof line) break;
+    }
+    bv_log("%s", line);
+    bv_log("    buffers (frame thread, last second): %u uploads, %u KB, %u ms inside", (unsigned)g_buf_n, (unsigned)g_buf_kb, (unsigned)(g_buf_us / 1000));
+    g_buf_n = g_buf_kb = g_buf_us = 0;
+    bv_fbo_sites_report();
+    memset(g_gap, 0, sizeof g_gap);
+    g_gap_lost = 0;
+}
 static void w_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    gap_hit();
     bv_st_draws++;
     notice_wipe();   /* update 184 */
     WIN("glDrawArrays(0x%x, %d, %d) prog %u tex %u fbo %u", (unsigned)bv_egl_swaps, (unsigned)mode, (int)first, (int)count, (unsigned)g_cur_prog, (unsigned)g_bound2d, fbo_current());
@@ -732,8 +841,10 @@ static void w_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     uint64_t t0 = bv_prof ? sceKernelGetProcessTimeWide() : 0;
     glDrawArrays(mode, first, count);
     if (bv_prof) bv_st_draw_us += (uint32_t)(sceKernelGetProcessTimeWide() - t0);
+    gap_end();
 }
 static void w_glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *idx) {
+    gap_hit();
     bv_st_draws++;
     notice_wipe();   /* update 184 */
     WIN("glDrawElements(0x%x, %d, 0x%x, %p) prog %u tex %u fbo %u", (unsigned)bv_egl_swaps, (unsigned)mode, (int)count, (unsigned)type, idx, (unsigned)g_cur_prog, (unsigned)g_bound2d, fbo_current());
@@ -746,6 +857,7 @@ static void w_glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvo
     uint64_t t0 = bv_prof ? sceKernelGetProcessTimeWide() : 0;
     glDrawElements(mode, count, type, idx);
     if (bv_prof) bv_st_draw_us += (uint32_t)(sceKernelGetProcessTimeWide() - t0);
+    gap_end();
 }
 
 /* glTexSubImage2D into a texture that has no storage would be a memcpy to address 0 inside vitaGL (the crash of 2026-10-26, ui_tex.sc): skip it and say so. */
@@ -982,8 +1094,27 @@ static void fc_note_uniform2(GLint loc, float x, float y) {
     GLuint p = g_cur_prog;
     if (p < FC_PROGS && g_prog_fc[p] && loc != -1 && loc == g_prog_off_loc[p]) { g_prog_off[p][0] = x; g_prog_off[p][1] = y; g_prog_off_set[p] = 1; }
 }
+/* update 192 (Reddit / user: brawlers behind an open popup are upside down, run 267 trace): with a popup open the game draws the whole screen
+ * into a full-size framebuffer object (720x408, texture 14) and the tile previews there with the gl_FragCoord program 24; the fixed rewrite
+ * "H - y" plus the per-target offset (0 for a full-size target) is right on the screen but upside down in that framebuffer. fcy_fullfbo=1:
+ * the rewrite uses the uniform bv_fcy (y' = bv_fcy.x + bv_fcy.y * y): (H, -1) on the screen and in smaller framebuffers (exactly the old
+ * behaviour, offset correction kept), (0, 1) in a framebuffer as tall as the screen (vitaGL's window position runs like OpenGL's there). */
+int bv_fcy_fullfbo = 1;
+#define FCY4_PROGS 1024
+static GLint g_fcy4_loc[FCY4_PROGS];
+static uint8_t g_fcy4_known[FCY4_PROGS];
 static void fcy4_before_draw(void) {
     GLuint p = g_cur_prog;
+    if (bv_fcy_fullfbo && p && p < FCY4_PROGS && p < FC_PROGS && g_prog_fc[p]) {
+        if (!g_fcy4_known[p]) { g_fcy4_known[p] = 1; g_fcy4_loc[p] = glGetUniformLocation(p, "bv_fcy"); }
+        if (g_fcy4_loc[p] != -1) {
+            int full = fbo_current() && fcy_target_height() == bv_gl_height;
+            if (full) glUniform2f(g_fcy4_loc[p], 0.0f, 1.0f);
+            else glUniform2f(g_fcy4_loc[p], (float)bv_gl_height, -1.0f);
+            static int said;
+            if (full && said < 6) { said++; bv_log("fcy_fullfbo: program %u draws into the full-size framebuffer %u: gl_FragCoord.y not flipped (#%d)", (unsigned)p, fbo_current(), said); }
+        }
+    }
     if (p >= FC_PROGS || !g_prog_fc[p] || g_prog_off_loc[p] == -1 || !g_prog_off_set[p]) return;
     int h = fcy_target_height();
     glUniform2f(g_prog_off_loc[p], g_prog_off[p][0], g_prog_off[p][1] + (float)(bv_gl_height - h));
@@ -1116,7 +1247,8 @@ static void w_glShaderSource(GLuint shader, GLsizei count, const GLchar *const *
             }
             all[at] = 0;
             int n = 0, other = 0;
-            char *fixed = (bv_fragcoord_fix == 1 || bv_fragcoord_fix == 4) ? bv_fix_fragcoord(all, bv_gl_height, &n, &other) : bv_fix_fragcoord_uniform(all, &n, &other);
+            char *fixed = (bv_fragcoord_fix == 1 || (bv_fragcoord_fix == 4 && !bv_fcy_fullfbo)) ? bv_fix_fragcoord(all, bv_gl_height, &n, &other)
+                                                                                                : bv_fix_fragcoord_uniform(all, &n, &other);   /* update 192 */
             if (other) bv_log("glShaderSource: shader %u uses gl_FragCoord in %d place(s) that are NOT rewritten", (unsigned)shader, other);
             free(all);
             if (fixed) {
@@ -1174,12 +1306,20 @@ static void w_glCompressedTexImage2D(GLenum target, GLint level, GLenum internal
     bv_gl_mem_check("glCompressedTexImage2D");
 }
 static void w_glBufferData(GLenum t, GLsizeiptr n, const void *d, GLenum u) {
+    gap_hit();
+    uint64_t bt0 = bv_gap_prof ? sceKernelGetProcessTimeWide() : 0;
     glBufferData(t, n, d, u);
+    if (bv_gap_prof && sceKernelGetThreadId() == bv_frame_thread) { g_buf_n++; g_buf_kb += (uint32_t)n >> 10; g_buf_us += (uint32_t)(sceKernelGetProcessTimeWide() - bt0); }
+    gap_end();
     glr_note('B', 0, (uint32_t)n, (uint32_t)t, (uint32_t)u);
     bv_gl_mem_check("glBufferData");
 }
 static void w_glBufferSubData(GLenum t, GLintptr off, GLsizeiptr n, const void *d) {
+    gap_hit();
+    uint64_t bt0 = bv_gap_prof ? sceKernelGetProcessTimeWide() : 0;
     glBufferSubData(t, off, n, d);
+    if (bv_gap_prof && sceKernelGetThreadId() == bv_frame_thread) { g_buf_n++; g_buf_kb += (uint32_t)n >> 10; g_buf_us += (uint32_t)(sceKernelGetProcessTimeWide() - bt0); }
+    gap_end();
     glr_note('U', 0, (uint32_t)n, (uint32_t)off, (uint32_t)t);
     bv_gl_mem_check("glBufferSubData");
 }

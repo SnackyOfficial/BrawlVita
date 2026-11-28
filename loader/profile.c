@@ -7,6 +7,7 @@
 void bv_profile_default(bv_profile *p) {
     memset(p, 0, sizeof *p);
     p->thumbnail = -1; p->name_color = -1;   /* update 182; update 184: after the memset (it wiped them: every brawler saved skin row 0) */
+    p->road_claimed = -2;                    /* update 195 */
     for (int k = 0; k < 96; k++) p->skinsel[k] = -1;
     p->version = 1;
     snprintf(p->name, sizeof p->name, "Vita");
@@ -163,6 +164,17 @@ int bv_profile_own_card(bv_profile *p, int card_row) {   /* update 174 */
     p->cards[p->n_cards++] = card_row;
     return 1;
 }
+int bv_profile_has_pin(const bv_profile *p, int pin_row) {   /* update 190 */
+    for (int i = 0; i < p->n_pins; i++) if (p->pins[i] == pin_row) return 1;
+    return 0;
+}
+int bv_profile_own_pin(bv_profile *p, int pin_row) {
+    if (pin_row < 0 || pin_row > 32000) return 0;
+    if (bv_profile_has_pin(p, pin_row)) return 1;
+    if (p->n_pins >= (int)(sizeof p->pins / sizeof p->pins[0])) return 0;
+    p->pins[p->n_pins++] = (short)pin_row;
+    return 1;
+}
 int bv_profile_has_skin(const bv_profile *p, int skin_row) {
     for (int i = 0; i < p->n_skins; i++)
         if (p->skins[i] == skin_row) return 1;
@@ -253,6 +265,12 @@ size_t bv_profile_format(const bv_profile *p, char *out, size_t cap) {
     for (int i = 0; i < p->n; i++) PUT("brawler=%d,%d,%d,%d,%d\n", p->b[i].row, p->b[i].trophies, p->b[i].best_trophies, p->b[i].power, p->b[i].power_points);
     for (int i = 0; i < p->n_skins; i++) PUT("skin=%d\n", p->skins[i]);
     for (int i = 0; i < p->n_cards; i++) PUT("card=%d\n", p->cards[i]);   /* update 174 */
+    for (int i = 0; i < p->n_pins; i++) PUT("pin=%d\n", p->pins[i]);      /* update 190 */
+    if (p->pass_premium) PUT("pass_premium=%d\n", p->pass_premium);       /* update 191 */
+    if (p->app_ver) PUT("app_ver=%d\n", p->app_ver);                      /* update 196 */
+    if (p->comp_v02) PUT("comp_v02=%d\ncomp_time=%ld\n", p->comp_v02, p->comp_time);
+    if (p->upd_read) PUT("upd_read=%d\n", p->upd_read);
+    if (p->road_claimed >= -1) PUT("road_claimed=%d\n", p->road_claimed); /* update 195 */
     if (p->thumbnail >= 0) PUT("thumbnail=%d\n", p->thumbnail);   /* update 182 */
     if (p->name_color >= 0) PUT("name_color=%d\n", p->name_color);
     for (int i = 0; i < 96; i++) if (p->skinsel[i] >= 0) PUT("skinsel=%d,%d\n", i, p->skinsel[i]);
@@ -298,6 +316,12 @@ int bv_profile_parse(bv_profile *p, const char *text) {
         else if (!strcmp(k, "tokens")) p->tokens = atoi(v);
         else if (!strcmp(k, "token_time")) p->token_time = atol(v);
         else if (!strcmp(k, "pass_tokens")) p->pass_tokens = atoi(v);
+        else if (!strcmp(k, "pass_premium")) p->pass_premium = atoi(v);   /* update 191 */
+        else if (!strcmp(k, "app_ver")) p->app_ver = atoi(v);             /* update 196 */
+        else if (!strcmp(k, "comp_v02")) p->comp_v02 = atoi(v);
+        else if (!strcmp(k, "comp_time")) p->comp_time = atol(v);
+        else if (!strcmp(k, "upd_read")) p->upd_read = atoi(v);
+        else if (!strcmp(k, "road_claimed")) p->road_claimed = atoi(v);   /* update 195 */
         else if (!strcmp(k, "exp")) p->exp = atoi(v);
         else if (!strcmp(k, "event_claimed")) bv_profile_claim_event(p, atoi(v));
         else if (!strcmp(k, "quest_brawler")) {
@@ -326,6 +350,8 @@ int bv_profile_parse(bv_profile *p, const char *text) {
         } else if (!strcmp(k, "skinsel")) { int b2 = -1, s2 = -1; if (sscanf(v, "%d,%d", &b2, &s2) == 2 && b2 >= 0 && b2 < 96 && s2 > 0) p->skinsel[b2] = (short)s2;   /* update 184: row 0 = the bug's value (Shelly's default), not a choice */
         } else if (!strcmp(k, "card") && sscanf(v, "%d", &a) == 1 && a >= 0) {   /* update 174 */
             bv_profile_own_card(p, a);
+        } else if (!strcmp(k, "pin") && sscanf(v, "%d", &a) == 1 && a >= 0) {   /* update 190 */
+            bv_profile_own_pin(p, a);
         } else if (!strcmp(k, "skin") && sscanf(v, "%d", &a) == 1 && a >= 0) {
             bv_profile_own_skin(p, a);
         } else if (!strcmp(k, "offer_day")) {

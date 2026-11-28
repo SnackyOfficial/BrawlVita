@@ -133,7 +133,7 @@ static void idle(int seconds) {
                 sceIoRemove(BV_DATA_DIR "/shot.req");
                 int slot = bv_shot_n < 4 ? bv_shot_n++ : 3;
                 bv_shot_frames[slot] = (int)bv_egl_swaps + 3;
-                bv_log("screenshot requested: frame %d -> ux0:data/BrawlVita/shot_%d.tga", bv_shot_frames[slot], bv_shot_frames[slot]);
+                bv_log("screenshot requested: frame %d -> " BV_DATA_DIR "/shot_%d.tga", bv_shot_frames[slot], bv_shot_frames[slot]);
             }
         }
         static uint32_t last_swaps_for_frame;
@@ -154,6 +154,8 @@ static void idle(int seconds) {
             last_swap_us = su; last_draws = dr; last_swaps_for_frame = sw;
         }
         { extern void bv_zones_report(void) __attribute__((weak)); if (bv_zones_report) bv_zones_report(); }   /* update 165 */
+        { extern void bv_gap_report(void); bv_gap_report(); }   /* update 189 */
+        { extern void bv_fnprof_report(void); bv_fnprof_report(); }   /* update 189 */
         {   /* update 144 (req. 23): where a slow frame goes - render target churn (create / destroy / reuse) and time inside vitaGL's draw calls */
             extern volatile uint32_t bv_gxm_rt_made __attribute__((weak)), bv_rtc_hits __attribute__((weak)), bv_rtc_kept __attribute__((weak)),
                 bv_gxm_rt_us __attribute__((weak)), bv_st_draw_us __attribute__((weak));

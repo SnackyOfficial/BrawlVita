@@ -4,7 +4,8 @@ What it does (nothing from the APKs is ever executed):
   1. checks the offline v29 APK (libraries: SHA-256) and the original v29 APK
   2. copies the two libraries + the assets from the offline APK, and Colette's 3D model files from the original APK
   3. optionally downloads the game's high-resolution pictures that were never inside the APK (official asset server, SHA-1 checked)
-  4. writes config.txt with the chosen profile (normal / modded / max)
+  4. writes config.txt with the chosen profile (normal / modded / max), graphics (performance / quality) and fps counter
+  4b. Performance mode: draws the animated scene textures once into still pictures (scw_bake.py), so busy maps run smoothly
   5. builds BrawlVita.vpk with your cover pictures (converted to the Vita's format) or the default black / white ones
   6. delivers everything to a folder, to the Vita over USB (VitaShell USB mode) or over FTP (VitaShell FTP server)
 
@@ -16,6 +17,7 @@ import io
 import json
 import os
 import queue
+import re
 import shutil
 import string
 import sys
@@ -30,7 +32,9 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageDraw, ImageFont
 
-VERSION = "0.1 beta"
+VERSION = "0.2 beta"
+RELEASES_API = "https://api.github.com/repos/SnackyOfficial/BrawlVita/releases?per_page=1"   # update check (public GitHub API, nothing is sent);
+# the list, not /releases/latest: that one skips pre-releases and every BrawlVita beta is one (v0.1-beta gave "Not Found")
 OFFLINE_LIBS = {
     "libg.so": "a96de7c77ef6fdf850eab24fdcf35c3ab93d0b52135b15dc82c8e23669e0574d",
     "libfmod.so": "a7d6bf28b1f89a672197a081a4c80742813c4e3e33014a84859dac7192201c00",
@@ -107,8 +111,11 @@ class Job:
             self.extract(data)
             if o["download"]:
                 self.download(data)
+            self.bake(data)
             with open(os.path.join(data, "config.txt"), "w", newline="\n") as fh:
                 fh.write("profile=%s\n" % o["profile"])
+                fh.write("graphics=%s\n" % o.get("graphics", "performance"))
+                fh.write("fps_counter=%d\n" % (1 if o.get("fps") else 0))
             vpk = os.path.join(stage, "BrawlVita.vpk")
             self.make_vpk(vpk)
             if o["mode"] == "folder":
@@ -123,6 +130,15 @@ class Job:
         finally:
             if o["mode"] != "folder":
                 shutil.rmtree(stage, ignore_errors=True)
+
+    def bake(self, data):
+        """Still pictures for the animated scene textures (used when graphics=performance; Quality keeps the originals)."""
+        self.log("Preparing Performance mode (still pictures for animated scene textures) ...")
+        try:
+            import scw_bake
+            scw_bake.bake_assets(os.path.join(data, "assets"), lambda m: self.log("  " + m))
+        except Exception as e:   # never fatal: without the pictures the game simply uses the animated textures
+            self.log("  note: Performance pictures not made (%s); the game uses the animated textures" % e)
 
     def extract(self, data):
         o = self.o
@@ -235,13 +251,19 @@ class Job:
             raise RuntimeError("%s does not look like the Vita's memory card (no 'data' folder). Start VitaShell's USB mode first." % root)
         dest = os.path.join(root, "data", "BrawlVita")
         files = self.files_of(data)
-        self.log("Copying %d files to %s ..." % (len(files), dest))
+        self.log("Copying %d files to %s (files already there with the same size are kept; saves are never touched) ..." % (len(files), dest))
+        same = 0
         for k, (p, rel) in enumerate(files):
             d = os.path.join(dest, rel.replace("/", os.sep))
+            if rel != "config.txt" and os.path.isfile(d) and os.path.getsize(d) == os.path.getsize(p):
+                same += 1
+                continue
             os.makedirs(os.path.dirname(d), exist_ok=True)
             shutil.copyfile(p, d)
             if k % 100 == 0:
                 self.progress(70 + 28 * k / max(1, len(files)))
+        if same:
+            self.log("  update: %d files were already up to date" % same)
         shutil.copyfile(vpk, os.path.join(root, "BrawlVita.vpk"))
         self.log("Done. On the Vita: leave USB mode, install ux0:BrawlVita.vpk with VitaShell, then start Brawl Vita.")
 
@@ -268,13 +290,23 @@ class Job:
 
         files = self.files_of(data)
         self.log("Uploading %d files (this takes a while) ..." % len(files))
+        same = 0
         for k, (p, rel) in enumerate(files):
             remote = "/ux0:/data/BrawlVita/" + rel
+            if rel != "config.txt":
+                try:
+                    if ftp.size(remote) == os.path.getsize(p):   # update: already there
+                        same += 1
+                        continue
+                except (ftplib.error_perm, ftplib.error_reply, ValueError, TypeError):
+                    pass
             mkdirs(os.path.dirname(remote))
             with open(p, "rb") as fh:
                 ftp.storbinary("STOR " + remote, fh)
             if k % 50 == 0:
                 self.progress(70 + 25 * k / max(1, len(files)))
+        if same:
+            self.log("  update: %d files were already up to date" % same)
         with open(vpk, "rb") as fh:
             ftp.storbinary("STOR /ux0:/BrawlVita.vpk", fh)
         if o["kubridge"]:
@@ -319,18 +351,30 @@ def removable_drives():
     if os.name != "nt":
         return []
     import ctypes
-    out = []
+    vita, other = [], []
     for letter in string.ascii_uppercase:
         root = "%s:\\" % letter
-        if ctypes.windll.kernel32.GetDriveTypeW(root) == 2:   # DRIVE_REMOVABLE
-            out.append(root)
-    return out
+        kind = ctypes.windll.kernel32.GetDriveTypeW(root)   # 2 = removable, 3 = fixed (VitaShell's USB drive can show up as either)
+        if kind not in (2, 3):
+            continue
+        try:
+            looks_like_vita = os.path.isdir(os.path.join(root, "data")) and os.path.isdir(os.path.join(root, "app"))
+        except OSError:
+            looks_like_vita = False
+        if looks_like_vita:
+            vita.append(root)
+        elif kind == 2:
+            other.append(root)
+    return vita + other   # drives that look like the Vita's memory card (data + app folders) first
 
 
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("BrawlVita installer %s" % VERSION)
+        self.update_note = tk.StringVar(value="")
+        threading.Thread(target=self.check_update, daemon=True).start()
+        ttk.Label(self, textvariable=self.update_note, foreground="#b00000").grid(row=200, column=0, columnspan=3, sticky="w", padx=8)
         self.resizable(False, False)
         self.q = queue.Queue()
         pad = {"padx": 6, "pady": 3}
@@ -349,6 +393,13 @@ class App(tk.Tk):
         for val, txt in (("normal", "Normal - start from 0"), ("modded", "Modded - normal, infinite resources"),
                          ("max", "Max - everything unlocked and maxed")):
             ttk.Radiobutton(fr, text=txt, value=val, variable=self.profile).pack(anchor="w", padx=6)
+        r += 1
+        self.graphics, self.fps = tk.StringVar(value="performance"), tk.BooleanVar(value=False)
+        fg = ttk.LabelFrame(self, text="Graphics (you can change it later in ux0:data/BrawlVita/config.txt)")
+        fg.grid(row=r, column=0, columnspan=3, sticky="we", **pad)
+        ttk.Radiobutton(fg, text="Performance - smoother; animated signs and screens stand still", value="performance", variable=self.graphics).pack(anchor="w", padx=6)
+        ttk.Radiobutton(fg, text="Quality - everything animated; busy maps run slower", value="quality", variable=self.graphics).pack(anchor="w", padx=6)
+        ttk.Checkbutton(fg, text="Show an fps counter", variable=self.fps).pack(anchor="w", padx=6)
         r += 1
         self.covers = {k: tk.StringVar() for k in COVERS}
         fc = ttk.LabelFrame(self, text="Cover art (optional; default: black with white BRAWLVITA)")
@@ -374,7 +425,10 @@ class App(tk.Tk):
         ttk.Radiobutton(fo, text="USB (VitaShell USB mode)", value="usb", variable=self.mode).grid(row=1, column=0, sticky="w", padx=6)
         self.usb_box = ttk.Combobox(fo, textvariable=self.usb, values=removable_drives(), width=33)
         self.usb_box.grid(row=1, column=1, padx=6)
-        ttk.Button(fo, text="Refresh", command=lambda: self.usb_box.configure(values=removable_drives())).grid(row=1, column=2, padx=6)
+        fu = ttk.Frame(fo)
+        fu.grid(row=1, column=2, padx=6)
+        ttk.Button(fu, text="Refresh", command=self.refresh_usb).pack(side="left")
+        ttk.Button(fu, text="Browse", command=lambda: self.usb.set(filedialog.askdirectory() or self.usb.get())).pack(side="left", padx=(4, 0))
         ttk.Radiobutton(fo, text="FTP (VitaShell, press SELECT)", value="ftp", variable=self.mode).grid(row=2, column=0, sticky="w", padx=6)
         ff = ttk.Frame(fo)
         ff.grid(row=2, column=1, sticky="w", padx=6)
@@ -394,6 +448,27 @@ class App(tk.Tk):
         self.go = ttk.Button(self, text="Install", command=self.start)
         self.go.grid(row=r, column=0, columnspan=3, pady=8)
         self.after(100, self.pump)
+
+    def check_update(self):
+        """Is a newer BrawlVita release on GitHub? (one public API request; nothing about the user is sent)"""
+        try:
+            import urllib.request
+            req = urllib.request.Request(RELEASES_API, headers={"User-Agent": "BrawlVita-installer", "Accept": "application/vnd.github+json"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                rel = json.loads(r.read().decode("utf-8"))
+                tag = (rel[0] if isinstance(rel, list) and rel else {}).get("tag_name", "")
+        except Exception:
+            return
+        def nums(t):
+            return [int(x) for x in re.findall(r"\d+", t)[:3]]
+        if tag and nums(tag) > nums(VERSION):
+            self.after(0, lambda: self.update_note.set("A newer BrawlVita is out: %s - github.com/SnackyOfficial/BrawlVita/releases" % tag))
+
+    def refresh_usb(self):
+        d = removable_drives()
+        self.usb_box.configure(values=d)
+        if d and not self.usb.get():
+            self.usb.set(d[0])
 
     def pick(self, var, types):
         p = filedialog.askopenfilename(filetypes=types)
@@ -426,6 +501,7 @@ class App(tk.Tk):
 
     def start(self):
         o = {"offline": self.offline.get(), "original": self.original.get(), "profile": self.profile.get(),
+             "graphics": self.graphics.get(), "fps": self.fps.get(),
              "covers": {k: v.get() for k, v in self.covers.items()}, "download": self.download.get(), "no_music": self.no_music.get(),
              "mode": self.mode.get(), "folder": self.folder.get(), "usb": self.usb.get(), "ip": self.ip.get().strip(),
              "port": self.port.get().strip() or "1337", "kubridge": self.kubridge.get()}

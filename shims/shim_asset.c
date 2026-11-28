@@ -17,7 +17,7 @@
 #include "../loader/stats.h"
 #include "shim.h"
 
-#define ASSET_DIR BV_DATA_DIR "/assets/"
+#define ASSET_DIR BV_GAME_DIR "/assets/"
 #include "../loader/botnames.h"
 #include "../loader/csvpatch.h"
 #include "../loader/maprot.h"
@@ -37,6 +37,10 @@ uint32_t bv_botname_seed;
 int bv_n_asset_alias;
 char bv_asset_alias[16][2][96];   /* update 174 */
 int bv_theme_fallback = 1;        /* update 175: built-in winter fallback (download-only Snowy files) */
+/* update 189 (v0.2) graphics=performance (default): a 3D scene sc3d/<name>.scw is read from sc3d/<name>_bvperf.scw when the installer made
+ * one - the same scene with its animated clip textures baked into still pictures (release/installer/scw_bake.py). the arcade Gem Grab map:
+ * 5-6 fps -> 56-78 fps (run 255), same colours (frame 0 of each clip). graphics=quality reads the originals. */
+int bv_graphics_perf = 1;
 static const char *const k_builtin_alias[][2] = {{"sc3d/bgr_snowy_ground.scw", "sc3d/bgr_canyon_ground.scw"}, {"sc3d/bgr_snowy.scw", "sc3d/bgr_canyon.scw"}};
 static int csv_patches_for(const char *name) {
     for (int i = 0; i < bv_n_csv_patch; i++)
@@ -89,14 +93,14 @@ static void quarantine_update_dir(void) {
         if (r >= 0 || (unsigned)r != 0x80010011u) break; /* done, or an error other than "exists" */
     }
     if (r >= 0) bv_log("update folder: moved aside to %s", to);
-    else bv_log("update folder: could NOT be moved aside (error 0x%08x): delete ux0:data/BrawlVita/fs/data/data/com.supercell.brawlstars/update in VitaShell", (unsigned)r);
+    else bv_log("update folder: could NOT be moved aside (error 0x%08x): delete " BV_DATA_DIR "/fs/data/data/com.supercell.brawlstars/update in VitaShell", (unsigned)r);
 }
 
 void bv_assets_selfcheck(void) {
     quarantine_update_dir();
     DIR *d = opendir(ASSET_DIR);
     if (!d) {
-        bv_log("assets: CANNOT OPEN " ASSET_DIR " (errno %d): the game's files must be directly inside ux0:data/BrawlVita/assets/", errno);
+        bv_log("assets: CANNOT OPEN " ASSET_DIR " (errno %d): the game's files must be directly inside " ASSET_DIR, errno);
         return;
     }
     int n = 0;
@@ -148,7 +152,17 @@ static void *w_AAssetManager_open(void *mgr, const char *name, int mode) {
         if (said++ < 8) bv_log("AAsset: %s refused in battle (no_highres_battle=1): normal-resolution texture instead", name);
         return NULL;
     }
-    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    SceUID fd = -1;
+    {   /* update 189: Performance mode scenes (the path buffer is reused: no second buffer on the caller's stack) */
+        size_t ln = strlen(name);
+        if (bv_graphics_perf && ln > 9 && ln < 200 && !strncmp(name, "sc3d/", 5) && !strcmp(name + ln - 4, ".scw") && !strstr(name, "_bvperf") &&
+            snprintf(path, sizeof path, ASSET_DIR "%.*s_bvperf.scw", (int)(ln - 4), name) < (int)sizeof path) {
+            fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+            if (fd >= 0) { static unsigned said; if (said++ < 24) bv_log("AAsset: %s -> still clip textures (graphics=performance)", name); }
+            snprintf(path, sizeof path, ASSET_DIR "%s", name);   /* back to the original name for the code below */
+        }
+    }
+    if (fd < 0) fd = sceIoOpen(path, SCE_O_RDONLY, 0);
     if (fd < 0) {   /* update 174: asset_alias=<missing>,<stand-in> (download-only files such as the winter map ground, run 206: black battle ground) */
         for (int i = 0; i < bv_n_asset_alias; i++)
             if (!strcmp(bv_asset_alias[i][0], name) && snprintf(path, sizeof path, ASSET_DIR "%s", bv_asset_alias[i][1]) < (int)sizeof path) {

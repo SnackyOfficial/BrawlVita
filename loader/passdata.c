@@ -45,6 +45,7 @@ int bv_pass_load_milestones(bv_passdata *p, const char *csv) {
     const char *s = csv;
     char f[64];
     int c_name = -1, c_type = -1, c_index = -1, c_season = -1, c_r1t = -1, c_r1c = -1, c_r1d = -1, c_r2t = -1, c_r2c = -1, c_r2d = -1;
+    int c_ps = -1, c_pr = -1;   /* update 191 */
     int col = 0, more = 1;
     while (*s && more) {
         more = csv_field(&s, f, sizeof f);
@@ -52,6 +53,8 @@ int bv_pass_load_milestones(bv_passdata *p, const char *csv) {
         else if (!strcmp(f, "Type")) c_type = col;
         else if (!strcmp(f, "Index")) c_index = col;
         else if (!strcmp(f, "Season")) c_season = col;
+        else if (!strcmp(f, "ProgressStart")) c_ps = col;
+        else if (!strcmp(f, "Progress")) c_pr = col;
         else if (!strcmp(f, "PrimaryLvlUpRewardType")) c_r1t = col;
         else if (!strcmp(f, "PrimaryLvlUpRewardCount")) c_r1c = col;
         else if (!strcmp(f, "PrimaryLvlUpRewardData")) c_r1d = col;
@@ -76,6 +79,8 @@ int bv_pass_load_milestones(bv_passdata *p, const char *csv) {
         g->type = type;
         g->index = to_int(cells[c_index], -1);
         g->season = to_int(cells[c_season], 0);
+        g->start = c_ps >= 0 && c_ps < nc ? to_int(cells[c_ps], 0) : 0;
+        g->progress = c_pr >= 0 && c_pr < nc ? to_int(cells[c_pr], 0) : 0;
         g->r1_type = to_int(cells[c_r1t], -1);
         g->r1_count = c_r1c >= 0 && c_r1c < nc ? to_int(cells[c_r1c], 1) : 1;
         if (c_r1d >= 0 && c_r1d < nc) { strncpy(g->r1_data, cells[c_r1d], sizeof g->r1_data - 1); }
@@ -304,6 +309,14 @@ int bv_pass_skin_row(const bv_passdata *p, const char *name) {
     return -1;
 }
 
+int bv_pass_tier_tokens(const bv_passdata *p, int season, int tokens) {
+    for (int i = 0; i < p->n; i++) {
+        const bv_pass_goal *g = &p->g[i];
+        if (g->type == 9 && g->season == season && g->progress > 0 && tokens >= g->start && tokens < g->start + g->progress) return g->progress;
+    }
+    return 0;
+}
+
 const bv_pass_goal *bv_pass_find(const bv_passdata *p, int type, int season, int index) {
     for (int i = 0; i < p->n; i++)
         if (p->g[i].type == type && p->g[i].season == season && p->g[i].index == index) return &p->g[i];
@@ -333,6 +346,10 @@ static int one_reward(const bv_passdata *p, int rtype, int count, const char *da
     } else if (rtype == 12 && !maxed && brawler_row >= 0) { /* power points */
         it->type = 6;
         it->brawler = brawler_row;
+        return 1;
+    }
+    if (rtype == 21) {                                 /* update 190: pin pack -> marker, offline_b.c picks the pins (was 189b: 100 coins) */
+        it->type = 1000 + rtype;
         return 1;
     }
     if (unmapped && *unmapped < 0) *unmapped = rtype;

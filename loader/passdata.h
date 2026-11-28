@@ -16,6 +16,7 @@ typedef struct bv_pass_goal {
     int r1_type, r1_count;       /* PrimaryLvlUpRewardType / Count */
     char r1_data[40];            /* PrimaryLvlUpRewardData (e.g. a skin name) */
     int r2_type, r2_count;       /* Secondary... (-1 = none) */
+    int start, progress;         /* update 191: ProgressStart / Progress (pass tokens where the tier starts / tokens it takes) */
     char r2_data[40];
 } bv_pass_goal;
 
@@ -49,6 +50,8 @@ int bv_daily_skin(const bv_passdata *p, int day, const int *owned, int n_owned, 
  * Returns how many were found. */
 int bv_daily_skins(const bv_passdata *p, int day, const int *owned, int n_owned, int *rows, int *prices, int max);
 const bv_pass_goal *bv_pass_find(const bv_passdata *p, int type, int season, int index);
+/* update 191: pass tokens one bought tier adds at `tokens` (the Progress of the free-track tier the player is in); 0 = last tier / unknown */
+int bv_pass_tier_tokens(const bv_passdata *p, int season, int tokens);
 /* update 184: skin_confs.csv text -> skin_brawler[] (needs skins + brawler names loaded); returns the number of skins mapped, -1 if no Character column */
 int bv_pass_load_skin_confs(bv_passdata *p, const char *csv);
 /* 0 = not sold, 1 = sold all year (also exclusive skins), 2 = seasonal (campaign 1 / 2 / 3) */

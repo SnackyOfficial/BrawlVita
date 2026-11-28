@@ -1,8 +1,10 @@
 #include "fake_jni.h"
 
+#include <psp2/io/fcntl.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -309,9 +311,85 @@ int bv_jni_kb_take(char *text, int cap, int *maxlen, int *multi) {
 }
 int bv_jni_kb_hidden(void) { int h = g_kb_hide; g_kb_hide = 0; return h; }
 static const char *str_of(uint32_t h);
+/* update 191 (user: unread club messages come back after every restart / match): ApplicationUtilBase.storeKeyValue / getKeyValue /
+ * removeKeyValue are the game's small saved settings (Android SharedPreferences): what the player has already seen, among others. They were
+ * answered without being kept. Now a table per profile, saved to ux0:data/BrawlVita/keyvalues_<profile>.txt (key TAB value per line). */
+#define KV_MAX 192
+static struct { char k[64]; char v[256]; } g_kv[KV_MAX];
+static int g_kv_n = -1;
+static void kv_path(char *out, size_t n) {
+    extern char bv_profile_slot[24];
+    snprintf(out, n, BV_DATA_DIR "/keyvalues_%s.txt", bv_profile_slot[0] ? bv_profile_slot : "default");
+}
+static void kv_load(void) {
+    if (g_kv_n >= 0) return;
+    g_kv_n = 0;
+    char path[96];
+    kv_path(path, sizeof path);
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0) return;
+    static char buf[KV_MAX * 330];
+    int len = sceIoRead(fd, buf, sizeof buf - 1);
+    sceIoClose(fd);
+    if (len <= 0) return;
+    buf[len] = 0;
+    for (char *line = buf; line && *line && g_kv_n < KV_MAX;) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        char *tab = strchr(line, '\t');
+        if (tab) {
+            *tab = 0;
+            snprintf(g_kv[g_kv_n].k, sizeof g_kv[0].k, "%s", line);
+            snprintf(g_kv[g_kv_n].v, sizeof g_kv[0].v, "%s", tab + 1);
+            g_kv_n++;
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    bv_log("keyvalues: %d saved settings loaded from %s", g_kv_n, path);
+}
+static void kv_save(void) {
+    char path[96], tmp[100];
+    kv_path(path, sizeof path);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    SceUID fd = sceIoOpen(tmp, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (fd < 0) return;
+    for (int i = 0; i < g_kv_n; i++) {
+        char line[330];
+        int n = snprintf(line, sizeof line, "%s\t%s\n", g_kv[i].k, g_kv[i].v);
+        if (n > 0) sceIoWrite(fd, line, (SceSize)(n < (int)sizeof line ? n : (int)sizeof line - 1));
+    }
+    sceIoClose(fd);
+    sceIoRemove(path);
+    sceIoRename(tmp, path);
+}
+static int kv_find(const char *k) {
+    for (int i = 0; i < g_kv_n; i++) if (!strcmp(g_kv[i].k, k)) return i;
+    return -1;
+}
+static uint32_t jni_NewStringUTF(void *env, const char *s);
 static uint64_t jni_dispatch(uint32_t obj, uint32_t mid, const uint32_t *a) {
     (void)obj;
     const id_rec *r = id_of(mid);
+    if (r && r->kind == 1 && !strcmp(g_classes[r->cls], "com/supercell/titan/ApplicationUtilBase") &&
+        (!strcmp(r->name, "storeKeyValue") || !strcmp(r->name, "getKeyValue") || !strcmp(r->name, "removeKeyValue"))) {   /* update 191 */
+        kv_load();
+        const char *k = str_of(a[0]);
+        if (!k || !k[0] || strlen(k) >= sizeof g_kv[0].k) return 0;
+        int i = kv_find(k);
+        if (r->name[0] == 'g') {   /* getKeyValue -> the saved String, or null */
+            return i >= 0 ? (uint64_t)jni_NewStringUTF(NULL, g_kv[i].v) : 0;
+        }
+        if (r->name[0] == 'r') {   /* removeKeyValue */
+            if (i >= 0) { g_kv[i] = g_kv[--g_kv_n]; kv_save(); }
+            return 0;
+        }
+        const char *v = str_of(a[1]);   /* storeKeyValue */
+        if (i < 0 && g_kv_n < KV_MAX) { i = g_kv_n++; snprintf(g_kv[i].k, sizeof g_kv[i].k, "%s", k); g_kv[i].v[0] = 1; }
+        if (i >= 0 && strcmp(g_kv[i].v, v ? v : "")) { snprintf(g_kv[i].v, sizeof g_kv[i].v, "%s", v ? v : ""); kv_save(); }
+        static unsigned said;
+        if (said++ < 40) bv_log("keyvalues: %s = '%.60s'", k, v ? v : "");
+        return 0;
+    }
     /* update 137 (K2 news): log what the game asks the HTTP client for (run 154: two startGetRequest calls at 61 s, news screen empty) */
     if (r && r->kind == 1 && !strcmp(r->name, "startGetRequest") && !strcmp(g_classes[r->cls], "com/supercell/titan/NativeHTTPClientManager")) {
         static int said;

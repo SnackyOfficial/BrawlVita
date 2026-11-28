@@ -41,11 +41,13 @@ typedef struct bvb_options {
     int team_m10, team_m14, team_m18, team_m1c; /* config team_member=A,B,C,D (0,0,1,3) */
     int team_f0, team_f8; /* config team_fields=A,B (1,1) */
     int trophy_road_claimed; /* config trophy_road_claimed (0; update 91 experiment G) */
+    int update_comp;         /* config update_comp (1; update 196): v0.1 saves get the Mega Box update compensation in the inbox */
     char give_skin[4][32]; /* config give_skin=<Name> (cycle 7 G4), up to 4 */
     int n_give_skin;
     int profile_gems;      /* config profile_gems=N (-1 = keep; cycle 7 G3) */
     int quests_on;
     int map_rotation;      /* config map_rotation (update 109 E3) */
+    char bench_map[32];    /* update 189 (v0.2 fps measurement): bench_map=<locations.csv Name> puts that map into its mode's event */
     int season_timer;      /* config season_timer (update 103 D4) */
     int season_days;       /* config season_days (70) */
     int home_on_14109;

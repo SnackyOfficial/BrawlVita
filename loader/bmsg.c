@@ -139,6 +139,22 @@ static int owned_brawlers(const bmsg_cfg *c, short out[][2], int max) {
     return n;
 }
 
+/* update 200: the count of owned card own_cards[i] in commodity list 6: 1 = owned, 2 = owned and selected (0x3a3070 owned = 1 or 2; 0x546a58
+ * selected = 2). The first owned star power and the first owned gadget of each brawler (gadget_card / sp_card from cards.csv) are selected;
+ * the client's own pick (no select command is decoded yet) only lasts until the next 24101. */
+static int card_count6(const bmsg_cfg *c, int i) {
+    int card = c->own_cards[i];
+    for (int b = 0; b < 96; b++)
+        for (int kind = 0; kind < 2; kind++) {
+            const short *pair = kind ? c->sp_card[b] : c->gadget_card[b];
+            if (card < 0 || (pair[0] != card && pair[1] != card)) continue;
+            for (int j = 0; j < i; j++)
+                if (c->own_cards[j] >= 0 && (c->own_cards[j] == pair[0] || c->own_cards[j] == pair[1])) return 1;   /* an earlier card of the pair */
+            return 2;
+        }
+    return 1;
+}
+
 /* 24101. The sequence follows the client's reader; comments name the groups. Counts that depend on the game's data tables are
  * taken from `g` (rows of table N). Brawler/skin/card lists contain only the selected brawler: a fresh account. */
 /* update 56: one shop offer (reader libg+0x51ada8, 17 reads, notes/2026-11-10-page-guard/shop_offers2.md); item = {OfferType, amount, table, row} */
@@ -226,7 +242,15 @@ void bmsg_own_home_data(bv_bs *s, const bmsg_cfg *c, const bmsg_game *g) {
         bs_vint(s, nt);
         for (int i = 0; i < nt; i++) bs_vint(s, i);
     }
-    bs_vint(s, 0);                       /* entries of the first reference list (none) */
+    /* update 197 (Reddit: equipped skins did not show in matches): HomeData +0x30 = the SELECTED SKINS (one DataRef(29) per brawler; command 506's
+     * execute 0x154db4 -> 0x58f4ec replaces the entry of that skin's brawler, else appends). It was always empty, so after login / every home
+     * refresh the battle had no selected skin and used the default one (the home card shows 24124's member skin, so it looked equipped). */
+    {
+        int ns = 0;
+        for (int r = 0; c->skin_sel && r < 96; r++) if (c->skin_sel[r] >= 0) ns++;
+        bs_vint(s, ns);
+        for (int r = 0; c->skin_sel && r < 96; r++) if (c->skin_sel[r] >= 0) bs_dataref(s, 29, c->skin_sel[r]);
+    }
     /* home +0x3c = OWNED SKINS (resources.md: a skin is owned if it is the brawler's default or in this list). The mod listed ALL of table 29, so every
      * skin showed as owned / "Obtained" (user 2026-11-12). Update 61: c->owned_skins = 0 sends none (only default skins); -1 = all (the mod). */
     {
@@ -411,8 +435,12 @@ void bmsg_own_home_data(bv_bs *s, const bmsg_cfg *c, const bmsg_game *g) {
     }
     bs_bool(s, 1);
 
-    bs_vint(s, n52);                     /* reference list over table 52, three VInts each */
+    /* reference list over table 52 (emotes = pins), three VInts each. update 190: only the pins the player owns (was: every row, as the old mod) */
+    int nown = 0;
+    for (int i = 0; i < n52; i++) if (!c->pins_known || c->pins_all || (i < 512 && c->pin_owned[i])) nown++;
+    bs_vint(s, nown);
     for (int i = 0; i < n52; i++) {
+        if (c->pins_known && !c->pins_all && !(i < 512 && c->pin_owned[i])) continue;
         bs_dataref(s, 52, i);
         bs_vint(s, 1);
         bs_vint(s, 1);
@@ -514,9 +542,21 @@ void bmsg_own_home_data(bv_bs *s, const bmsg_cfg *c, const bmsg_game *g) {
     bs_vint(s, 0);
     bs_vint(s, 0);
     bs_int(s, 0);
-    bs_int(s, 1);
-    bs_vint(s, 0);
-    bs_vint(s, 0);
+    bs_int(s, 1);                        /* LogicClientHome +0x08 home id (LogicLong) */
+    /* update 196: LogicClientHome +0x14 = the INBOX (decode 0x535000: VInt count, then per entry VInt type + body, then VInt +0x2c) */
+    {
+        int nn = c->n_notif < 0 ? 0 : (c->n_notif > BMSG_MAX_NOTIF ? BMSG_MAX_NOTIF : c->n_notif);
+        bs_vint(s, nn);
+        for (int i = 0; i < nn; i++) {
+            bs_vint(s, 81);                          /* text message */
+            bs_int(s, c->notif[i].id);               /* +0x04 id (command 528 names it) */
+            bs_bool(s, c->notif[i].read != 0);       /* +0x08 read */
+            bs_int(s, c->notif[i].age > 0 ? c->notif[i].age : 0);   /* +0x0c seconds ago */
+            bs_string(s, c->notif[i].text);          /* +0x10 text */
+            bs_vint(s, c->notif[i].sender);          /* +0x28 1 = system sender */
+        }
+    }
+    bs_vint(s, 0);                       /* LogicClientHome +0x2c */
     bs_bool(s, 1);
     bs_bool(s, 0);
     bs_vint(s, 0);
@@ -579,12 +619,16 @@ void bmsg_own_home_data(bv_bs *s, const bmsg_cfg *c, const bmsg_game *g) {
         if (list == 1) bs_vint(s, 0);
     }
 
-    /* last card list (the mod's l6, also built from the owned brawlers): the unlock cards again, count 1 each (kept from update 34) */
-    bs_vint(s, n);
+    /* last card list (the mod's l6, also built from the owned brawlers): the unlock cards again, count 1 each (kept from update 34).
+     * Update 200 (user: the Max account has no gadgets / star powers): the game reads a brawler's star power / gadget from THIS list (commodity
+     * list 6): 0x68ad54(avatar, MetaType, hero) loops over the cards of the hero and takes the first with getCommodity(avatar, 6, card) == 1 or 2
+     * (2 = selected). Called by the hero-data loadout builder 0x3d0dd0. Update 174 put the owned gadget / star power cards in list 0 only. */
+    bs_vint(s, n + ncard);
     for (int i = 0; i < n; i++) {
         bs_dataref(s, 23, own[i][1]);
         bs_vint(s, 1);
     }
+    for (int i = 0; i < ncard; i++) { bs_dataref(s, 23, c->own_cards[i]); bs_vint(s, card_count6(c, i)); }
     for (int i = 0; i < 12; i++) bs_vint(s, c->avatar_tail[i]);   /* update 57: configurable (avatar_tail=), default = the mod's 0,0,0,1,0,0,0,0,0,0,0,2 */
     bs_vint(s, 1585502369);
 }
@@ -640,7 +684,14 @@ void bmsg_avatar_update(bv_bs *s, const bmsg_cfg *c, int selected_map_row) {
     bs_vint(s, 0);
     bs_vint(s, 0); /* skin slot A: null reference */
     bs_vint(s, 0); /* skin slot B: null reference */
-    zeros(s, 4);
+    /* update 194 (friendly battles, decode 0x398c10 / 0x51d288 / 0x1ae370): member VInt +0x38, then the team's lists +0x24, +0x28 and the
+     * int list +0x30. The Play handler 0x6e2bb0 takes the FRIENDLY path (0x6e30ec: min teams / players, then start) when 0x1ae370(team)
+     * returns 0, i.e. when the +0x30 list exists. Experiment friendly_room=N: N entries in it (values friendly_val). */
+    bs_vint(s, 0);   /* member +0x38 */
+    bs_vint(s, 0);   /* team list +0x24 */
+    bs_vint(s, 0);   /* team list +0x28 */
+    bs_vint(s, c->friendly_room > 0 ? c->friendly_room : 0);   /* team int list +0x30 */
+    for (int i = 0; i < c->friendly_room && i < 16; i++) bs_vint(s, c->friendly_val + (c->friendly_inc ? i : 0));
     bs_vint(s, 6);
 }
 
@@ -735,23 +786,28 @@ void bmsg_box_delivery(bv_bs *s, int unit_type, const bmsg_box_item *items, int 
 void bmsg_box_delivery_claim(bv_bs *s, int unit_type, const bmsg_box_item *items, int n, int ctype, int ctier2, int cseason) {
     box_delivery(s, unit_type, items, n, ctype, ctier2, cseason);
 }
+static void put_unit_items(bv_bs *s, const bmsg_box_item *items, int n);
+/* update 191 (user: 3 Mega Boxes must open as 3 boxes): one 203 with several delivery units (each unit = one box with its own model + items) */
+void bmsg_box_delivery_units(bv_bs *s, const int *unit_types, const bmsg_box_item (*items)[BMSG_BOX_MAX], const int *counts, int nunits) {
+    bs_vint(s, 203);
+    bs_vint(s, 0);
+    bs_vint(s, nunits);
+    for (int u = 0; u < nunits; u++) {
+        bs_vint(s, unit_types[u]);
+        bs_vint(s, counts[u]);
+        put_unit_items(s, items[u], counts[u]);
+    }
+    bs_bool(s, 0);
+    bs_vint(s, 0); bs_vint(s, 0); bs_vint(s, 0);
+    bs_vint(s, 0); bs_vint(s, -1); bs_vint(s, 0); bs_vint(s, 0); bs_vint(s, 0);
+}
 static void box_delivery(bv_bs *s, int unit_type, const bmsg_box_item *items, int n, int ctype, int ctier2, int cseason) {
     bs_vint(s, 203);       /* server command id: give delivery items */
     bs_vint(s, 0);         /* f1 (-> home +0xbc, unknown) */
     bs_vint(s, 1);         /* one delivery unit */
     bs_vint(s, unit_type);
     bs_vint(s, n);
-    for (int i = 0; i < n; i++) {
-        bs_vint(s, items[i].amount);
-        if ((items[i].type == 6 || items[i].type == 1) && items[i].brawler >= 0) bs_dataref(s, 16, items[i].brawler);   /* update 144: 1 = brawler unlock (ref8) */
-        else bs_dataref(s, 0, 0);
-        bs_vint(s, items[i].type);
-        if (items[i].type == 9 && items[i].skin >= 0) bs_dataref(s, 29, items[i].skin); /* update 64: skin (ref0c) */
-        else bs_dataref(s, 0, 0);
-        bs_dataref(s, 0, 0); /* pin */
-        if (items[i].type == 4 && items[i].card >= 0) bs_dataref(s, 23, items[i].card); else bs_dataref(s, 0, 0); /* type 4 reference (update 174: gadget / star power card) */
-        bs_vint(s, 0);       /* extra */
-    }
+    put_unit_items(s, items, n);
     bs_bool(s, 0);         /* hasExtra: the only Boolean here, one byte */
     bs_vint(s, ctype);     /* g30: pass claim type (cycle 6, handler 0x1fe5b4 marks the tier claimed when g34 >= 1) */
     bs_vint(s, ctier2);    /* g34: tier + 2 */
@@ -761,6 +817,28 @@ static void box_delivery(bv_bs *s, int unit_type, const bmsg_box_item *items, in
     bs_vint(s, 0);
     bs_vint(s, 0);
     bs_vint(s, 0);
+}
+static void put_unit_items(bv_bs *s, const bmsg_box_item *items, int n) {
+    for (int i = 0; i < n; i++) {
+        bs_vint(s, items[i].amount);
+        if ((items[i].type == 6 || items[i].type == 1) && items[i].brawler >= 0) bs_dataref(s, 16, items[i].brawler);   /* update 144: 1 = brawler unlock (ref8) */
+        else bs_dataref(s, 0, 0);
+        bs_vint(s, items[i].type);
+        if (items[i].type == 9 && items[i].skin >= 0) bs_dataref(s, 29, items[i].skin); /* update 64: skin (ref0c) */
+        else bs_dataref(s, 0, 0);
+        if (items[i].type == 11 && items[i].card >= 0) bs_dataref(s, 52, items[i].card); else bs_dataref(s, 0, 0); /* pin (update 190: item 11 = pin, row in .card) */
+        if (items[i].type == 4 && items[i].card >= 0) bs_dataref(s, 23, items[i].card); else bs_dataref(s, 0, 0); /* type 4 reference (update 174: gadget / star power card) */
+        bs_vint(s, 0);       /* extra */
+    }
+}
+
+int bmsg_offer_boxes(int index, const bmsg_cfg *c, int *box_type, uint32_t *seed0) {   /* update 191 */
+    if (!c->n_offers || index < 0 || index >= c->n_offers || index >= BMSG_MAX_OFFERS) return 0;
+    const bmsg_offer *o = &c->offers[index];
+    if (!(o->type == 0 || o->type == 6 || o->type == 10 || o->type == 14)) return 0;
+    *box_type = o->type == 10 ? 3 : o->type == 14 ? 1 : 2;
+    *seed0 = (uint32_t)(index * 7919 + o->price);
+    return o->amount > 0 ? o->amount : 1;
 }
 
 /* update 65: model 10 = Brawl Box, 11 = Mega Box, 12 = Big Box (user runs 57 + 60). Shop: Big Box sends boxType 1, Mega Box boxType 3 (both seen).
@@ -787,6 +865,21 @@ int bmsg_parse_pass_claim(const void *body, size_t len, int f[4]) {
     for (int i = 0; i < 4; i++) (void)rd_vint(&r);
     for (int i = 0; i < 4; i++) f[i] = (int)rd_vint(&r);
     return !r.err;
+}
+
+int bmsg_parse_cmd_head(const void *body, size_t len, int *a, int *b) {
+    bv_rd r;
+    rd_init(&r, body, len);
+    (void)rd_vint(&r);
+    (void)rd_vint(&r);
+    (void)rd_vint(&r);
+    int32_t n = rd_vint(&r);
+    if (r.err || n < 1) return -1;
+    int32_t id = rd_vint(&r);
+    for (int i = 0; i < 4; i++) (void)rd_vint(&r);
+    *a = (int)rd_vint(&r);
+    *b = r.pos < r.len ? r.p[r.pos] : 0;
+    return r.err ? -1 : (int)id;
 }
 
 int bmsg_parse_selection(const void *body, size_t len, int *brawler_row, int *skin_row) {
@@ -891,10 +984,26 @@ int bmsg_offer_items(int index, const bmsg_cfg *c, bmsg_box_item *out) {
         if (o->type == 0 || o->type == 6 || o->type == 10 || o->type == 14) {   /* cycle 6: boxes -> rolled contents, `amount` boxes */
             int bt = o->type == 10 ? 3 : o->type == 14 ? 1 : 2;
             int n = bmsg_box_roll(bt, (uint32_t)(index * 7919 + o->price), c, c->box_coin_type, out);
+            /* update 189 (v0.2, user: special offer boxes do not give the right amount): every box of the offer counts - coins summed, power points
+             * summed per brawler, new brawlers / cards added (was: only the coins of the extra boxes) */
             for (int k = 1; k < o->amount && n > 0; k++) {
                 bmsg_box_item more[BMSG_BOX_MAX];
                 int m = bmsg_box_roll(bt, (uint32_t)(index * 7919 + k * 104729), c, c->box_coin_type, more);
-                if (m > 0 && more[0].type == out[0].type) out[0].amount += more[0].amount;
+                for (int j = 0; j < m; j++) {
+                    int q = 0;
+                    for (; q < n; q++)
+                        if (out[q].type == more[j].type && (more[j].type == c->box_coin_type || (more[j].type == 6 && out[q].brawler == more[j].brawler))) break;
+                    if (q < n && (more[j].type == c->box_coin_type || more[j].type == 6)) { out[q].amount += more[j].amount; continue; }
+                    int dup = 0;   /* the same brawler / card twice: keep one */
+                    for (q = 0; q < n; q++)
+                        if (out[q].type == more[j].type && ((more[j].type == 1 && out[q].brawler == more[j].brawler) || (more[j].type == 4 && out[q].card == more[j].card))) dup = 1;
+                    if (!dup && n < BMSG_BOX_MAX) out[n++] = more[j];
+                    else if (!dup && more[j].type == 6) {   /* full: the power points go to a stack already there (or become coins) */
+                        int t = 0;
+                        while (t < n && out[t].type != 6) t++;
+                        if (t < n) out[t].amount += more[j].amount; else out[0].amount += more[j].amount;
+                    }
+                }
             }
             return n;
         }
@@ -944,7 +1053,9 @@ int bmsg_box_roll(int box_type, uint32_t seed, const bmsg_cfg *c, int coin_type,
          * Big Box = 3 rolls, Mega Box = 10. Gadgets / star powers: their delivery item type is not decoded yet (docs/BOXES.md) - not given. */
         int unit = bmsg_box_unit(box_type);
         int rolls = unit == 11 ? 10 : unit == 12 ? 3 : 1;
-        int stacks = unit == 11 ? 5 : unit == 12 ? 2 + RND(2) : 2;   /* update 174: the opening screen counts items without the coins (user: 1 / 1 / 4) */
+        /* update 189 (v0.2, user: Mega Boxes underrewarded, fixed power points per brawler): 2020-style - power points go to 4-6 brawlers in a
+         * Mega Box, 2-3 in a Big Box, in a random split */
+        int stacks = unit == 11 ? 5 : unit == 12 ? 2 + RND(2) : 2;   /* update 198 (user): a Mega Box always has 5 power-point stacks; brawlers / cards dropped add their own items */
         int n = 0, coins = 0, got[8], ng = 0;
         for (int k = 0; k < rolls; k++) {
             int r = RND(10000);
@@ -955,8 +1066,8 @@ int bmsg_box_roll(int box_type, uint32_t seed, const bmsg_cfg *c, int coin_type,
                 if (ng) { tmp = *c; for (int i = 0; i < ng; i++) if (got[i] >= 0 && got[i] < 96) tmp.br_has[got[i]] = 1; cc = &tmp; }
                 b = bmsg_box_brawler(cc, r, (uint32_t)RND(1 << 15));
             }
+            coins += 12 + RND(19);                                     /* update 189: every roll gives coins (12-30, about 21; Mega ~210) */
             if (b >= 0) { got[ng++] = b; continue; }
-            coins += 8 + RND(25);                                      /* coins per roll: UNVERIFIED amount (docs/BOXES.md) */
         }
         out[n].type = coin_type; out[n].amount = coins > 0 ? coins : 8; out[n].brawler = -1; out[n].skin = -1; n++;
         short own[64][2];
@@ -966,12 +1077,19 @@ int bmsg_box_roll(int box_type, uint32_t seed, const bmsg_cfg *c, int coin_type,
             if (pw < 8) elig[ne++] = rr;
         }
         if (ne == 0) out[0].amount *= 2;                             /* every brawler maxed: coins instead of power points */
-        int pp_total = rolls * (6 + RND(14));                         /* power points: UNVERIFIED amount */
+        int pp_total = 0;
+        for (int k = 0; k < rolls; k++) pp_total += 10 + RND(21);   /* update 189: 10-30 power points per roll (about 20; Mega ~200) */
         int ns = stacks < ne ? stacks : ne;
         if (unit != 11 && unit != 12 && ng > 0) ns = 0;                /* update 170 (user rule): a Brawl Box with a brawler = coins + that brawler (2 items) */
-        for (int k = 0; k < ns && n < BMSG_BOX_MAX; k++) {
+        int wsum = 0, w[8];
+        for (int k = 0; k < ns && k < 8; k++) { w[k] = 20 + RND(81); wsum += w[k]; }   /* update 189: random split (each stack 20..100 parts) */
+        int given = 0;
+        for (int k = 0; k < ns && k < 8 && n < BMSG_BOX_MAX; k++) {
             int pick = RND(ne);                                        /* distinct brawlers: take it out of the list */
-            out[n].type = 6; out[n].amount = pp_total / ns + (k == 0 ? pp_total % ns : 0); out[n].brawler = elig[pick]; out[n].skin = -1; n++;
+            int amt = k == ns - 1 ? pp_total - given : pp_total * w[k] / (wsum ? wsum : 1);
+            if (amt < 1) amt = 1;
+            given += amt;
+            out[n].type = 6; out[n].amount = amt; out[n].brawler = elig[pick]; out[n].skin = -1; n++;
             elig[pick] = elig[--ne];
         }
         for (int i = 0; i < ng && n < BMSG_BOX_MAX; i++) { out[n].type = 1; out[n].amount = 1; out[n].brawler = got[i]; out[n].skin = -1; out[n].card = -1; n++; }   /* item 1 = unlock (boxes.md) */

@@ -14,6 +14,10 @@ static void profile_add_items(bvb_state *st, const bmsg_box_item *it, int n) {
             bv_brawler *b = bv_profile_unlock(st->profile, it[i].brawler);
             if (b && it[i].brawler < 96) { st->cfg.br_has[it[i].brawler] = 1; st->cfg.br_tro[it[i].brawler] = 0; st->cfg.br_best[it[i].brawler] = 0; st->cfg.br_pow[it[i].brawler] = 0; }
         }
+        else if (it[i].type == 11 && it[i].card >= 0) {                   /* update 190: a pin */
+            bv_profile_own_pin(st->profile, it[i].card);
+            if (it[i].card < 512) st->cfg.pin_owned[it[i].card] = 1;
+        }
         else if (it[i].type == 4 && it[i].card >= 0) {                    /* update 174: a gadget / star power card */
             bv_profile_own_card(st->profile, it[i].card);
             st->cfg.own_cards = st->profile->cards; st->cfg.n_own_cards = st->profile->n_cards;
@@ -25,6 +29,7 @@ static void profile_add_items(bvb_state *st, const bmsg_box_item *it, int n) {
         }
     }
 }
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 /* Phase 3: the profile of world bot `idx` (24113): the same builder as the player's, filled from the bot */
@@ -33,6 +38,8 @@ static void world_bot_profile(bvb_state *st, const bvb_game_if *gi, int idx) {
     const bw_world *w = st->world;
     const bw_bot *b = &w->bots[idx];
     c = st->cfg;
+    c.skin_sel = NULL;   /* update 197: not the player's selected skins */
+    c.n_notif = 0;       /* update 197: nor the player's inbox */
     c.unlock_all = 0;
     memset(c.br_has, 0, sizeof c.br_has);
     c.brawler_row = w->br_row[b->fav < w->n_br ? b->fav : 0];
@@ -178,6 +185,46 @@ void bvb_init(bvb_state *st, const bvb_game_if *gi) {
 
 typedef enum { M_LOGIN_OK, M_HOME, M_AVATAR, M_ACK, M_MM_STATUS, M_MM_CANCELLED } which;
 
+/* update 196: the inbox (hamburger menu -> Inbox). Entries are rebuilt from the profile before every 24101:
+ *   - id 1: the v0.1 -> v0.2 update compensation. Seeing it in the inbox makes the client send command 528 {1, 0} (0x51ac50, unread type 81);
+ *     the reply is a Mega Box (24111 / 203), once (profile comp_v02 1 -> 2).
+ *   - id >= 1000: 'a new version is available', from the Vita's update check (loader/update_check.c, config update_check; absent on the host). */
+#define BV_NOTIF_COMP 1
+extern int bv_update_info(const char **tag, long *since) __attribute__((weak));
+static void inbox_build(bvb_state *st) {
+    static char upd_text[224];
+    bmsg_cfg *c = &st->cfg;
+    bv_profile *p = st->profile;
+    long now = (long)time(NULL);
+    int n = 0;
+    c->n_notif = 0;
+    if (!p) return;
+    if (bv_update_info) {
+        const char *tag = NULL;
+        long since = 0;
+        int id = bv_update_info(&tag, &since);
+        if (id > 0 && tag && tag[0] && n < BMSG_MAX_NOTIF) {
+            snprintf(upd_text, sizeof upd_text, "NEW VERSION AVAILABLE\nBrawlVita %s is out! Get it from github.com/SnackyOfficial/BrawlVita "
+                     "(Releases) and run the new installer. Your saves are kept.", tag);
+            c->notif[n].id = id;
+            c->notif[n].read = p->upd_read == id;
+            c->notif[n].age = since > 0 && now > since ? (int)(now - since) : 0;
+            c->notif[n].sender = 1;
+            c->notif[n].text = upd_text;
+            n++;
+        }
+    }
+    if (p->comp_v02 >= 1 && n < BMSG_MAX_NOTIF) {
+        c->notif[n].id = BV_NOTIF_COMP;
+        c->notif[n].read = p->comp_v02 >= 2;
+        c->notif[n].age = p->comp_time > 0 && now > p->comp_time ? (int)(now - p->comp_time) : 0;
+        c->notif[n].sender = 1;
+        c->notif[n].text = "UPDATE COMPENSATION\nThanks for playing BrawlVita since v0.1! Here is a free Mega Box for updating to v0.2. Enjoy!";
+        n++;
+    }
+    c->n_notif = n;
+}
+
 static void send_msg(bvb_state *st, const bvb_game_if *gi, which w) {
     bv_bs s;
     bs_init(&s);
@@ -189,6 +236,7 @@ static void send_msg(bvb_state *st, const bvb_game_if *gi, which w) {
         break;
     case M_HOME:
         type = BMSG_OWN_HOME_DATA;
+        inbox_build(st);   /* update 196 */
         bmsg_own_home_data(&s, &st->cfg, &st->game);
         break;
     case M_AVATAR:
@@ -421,6 +469,60 @@ static int handle_send(bvb_state *st, const bvb_game_if *gi, void *msg) {
                 int hi = (int)((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]);
                 int lo = (int)((uint32_t)p[4] << 24 | (uint32_t)p[5] << 16 | (uint32_t)p[6] << 8 | p[7]);
                 if (hi == BW_ID_HI && lo >= 1 && lo <= st->world->n_bots) { world_bot_profile(st, gi, lo - 1); w14113 = 1; }
+            }
+        }
+        /* update 189 (v0.2, Reddit report: name changing does not work): 10212 = change name (String name, Bool; client decoder +0x50 / +0x54).
+         * The name (1..15 printable characters) is saved in the profile and confirmed with server command 201 (String name, VInt, base tail),
+         * carried by 24111 like our 203 deliveries. 14600 (the name check while typing) needs no answer here. */
+        /* update 189b (user: Continue does nothing): Continue sends 14600 (String name) and waits for 20300 = Bool invalid (+0x50; set -> error
+         * code +0x54 picks TID_INVALID_NAME...), Int error code, String name (decoder 0x504108, handler 0x3e5ab8). Answer: valid. */
+        if (type == 14600 && gi->msg_payload) {
+            const uint8_t *p = NULL;
+            size_t len = 0;
+            if (gi->msg_payload(gi->ctx, msg, &p, &len) && p && len >= 4) {
+                int32_t n = (int32_t)((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]);
+                char nm[64];
+                int k = 0;
+                for (int32_t i = 0; n > 0 && (size_t)(4 + i) < len && i < n && k < 63; i++) nm[k++] = (char)p[4 + i];
+                nm[k] = 0;
+                bv_bs cs;
+                bs_init(&cs);
+                bs_bool(&cs, k == 0);   /* empty name: invalid */
+                bs_int(&cs, 0);
+                bs_string(&cs, nm);
+                if (!cs.failed) gi->deliver(gi->ctx, 20300, 0, cs.data, cs.len);
+                bs_free(&cs);
+                if (gi->log) gi->log(gi->ctx, "offline: name check '%s' (14600) -> 20300 %s", nm, k ? "valid" : "invalid");
+            }
+        }
+        if (type == 10212 && st->profile && gi->msg_payload) {
+            const uint8_t *p = NULL;
+            size_t len = 0;
+            if (gi->msg_payload(gi->ctx, msg, &p, &len) && p && len >= 4) {
+                int32_t n = (int32_t)((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]);
+                char nm[32];
+                int k = 0;
+                for (int32_t i = 0; n > 0 && (size_t)(4 + i) < len && i < n && k < 15; i++) {
+                    uint8_t c = p[4 + i];
+                    if (c >= 0x20 && c != 0x7f) nm[k++] = (char)c;   /* UTF-8 bytes of other alphabets pass through */
+                }
+                while (k > 0 && (nm[k - 1] & 0xc0) == 0x80) k--;   /* never cut a UTF-8 character in half */
+                if (k > 0 && (nm[k - 1] & 0x80)) k--;
+                nm[k] = 0;
+                if (k > 0) {
+                    snprintf(st->profile->name, sizeof st->profile->name, "%s", nm);
+                    st->cfg.player_name = st->profile->name;
+                    if (st->profile_save) st->profile_save();
+                    bv_bs ns;
+                    bs_init(&ns);
+                    bs_vint(&ns, 201);
+                    bs_string(&ns, st->profile->name);
+                    bs_vint(&ns, 1);
+                    bs_vint(&ns, 0); bs_vint(&ns, -1); bs_vint(&ns, 0); bs_vint(&ns, 0); bs_vint(&ns, 0);   /* base tail as in 203 */
+                    if (!ns.failed) gi->deliver(gi->ctx, BMSG_SERVER_COMMAND, 0, ns.data, ns.len);
+                    bs_free(&ns);
+                    if (gi->log) gi->log(gi->ctx, "offline: name changed to '%s' (10212 -> 24111 command 201, saved)", st->profile->name);
+                }
             }
         }
         if (type == 14114 && st->cfg.battle_log && st->profile) {
@@ -733,6 +835,24 @@ static int handle_send(bvb_state *st, const bvb_game_if *gi, void *msg) {
                         } else if (cmds[q].id == 527 && cmds[q].cls == 43 && cmds[q].v[0] >= 0) {   /* update 182: name colour */
                             st->profile->name_color = cmds[q].v[0]; st->cfg.name_color_row = cmds[q].v[0]; changed = 1;
                             if (gi->log) gi->log(gi->ctx, "offline: name colour row %d kept", cmds[q].v[0]);
+                        } else if (cmds[q].id == 528) {   /* update 196: an inbox entry seen (0x51ac50) or its button pressed (0x5260fc) */
+                            int nid = cmds[q].v[0];
+                            if (nid == BV_NOTIF_COMP && st->profile->comp_v02 == 1) {
+                                bmsg_box_item it[BMSG_BOX_MAX];
+                                int ni = bmsg_box_roll(3, (uint32_t)time(NULL) * 2654435761u ^ 0x2196u, &st->cfg, st->cfg.box_coin_type, it);
+                                bv_bs s;
+                                bs_init(&s);
+                                bmsg_box_delivery(&s, bmsg_box_unit(3), it, ni);
+                                if (!s.failed) gi->deliver(gi->ctx, BMSG_SERVER_COMMAND, 0, s.data, s.len);
+                                bs_free(&s);
+                                profile_add_items(st, it, ni);
+                                st->profile->comp_v02 = 2;
+                                changed = 1;
+                                if (gi->log) gi->log(gi->ctx, "offline: inbox: update compensation collected -> Mega Box (unit %d, %d items)", bmsg_box_unit(3), ni);
+                            } else if (nid >= 1000) {
+                                if (st->profile->upd_read != nid) { st->profile->upd_read = nid; changed = 1; }
+                                if (gi->log) gi->log(gi->ctx, "offline: inbox: new-version entry %d seen", nid);
+                            } else if (gi->log) gi->log(gi->ctx, "offline: inbox: entry %d seen (528, %d)", nid, cmds[q].v[1]);
                         } else if (cmds[q].id == 503 && cmds[q].v[1] == 2) {
                             int slot = cmds[q].v[0];
                             for (int i = 0; i < 8; i++) {
@@ -778,6 +898,27 @@ static int handle_send(bvb_state *st, const bvb_game_if *gi, void *msg) {
                 }
                 /* update 65: Brawl Pass reward claim (command 517, run 60: Poco Starr claim loaded forever). Logged always; answered only with the
                  * experiment pass_claim_reply=1 (a minimal delivery: does the client wait for ANY 203?) */
+                {   /* update 191 (user: bought pass tiers / the pass were lost at a restart): 536 = buy one tier (30 gems), 534 = buy the pass
+                     * (169 gems). The client applies both locally; the profile now follows (tokens of one tier, premium flag, gems) and is saved. */
+                    int ca = 0, cb = 0, cid = bmsg_parse_cmd_head(p, len, &ca, &cb);
+                    if (cid == 536 && st->profile) {
+                        int add = st->pass ? bv_pass_tier_tokens(st->pass, st->cfg.pass_season, st->profile->pass_tokens) : 0;
+                        if (add > 0) {
+                            st->profile->pass_tokens += add;
+                            st->cfg.pass_tokens = st->profile->pass_tokens;
+                            st->profile->gems -= 30;
+                            if (st->profile->gems < 0) st->profile->gems = 0;
+                        }
+                        if (gi->log) gi->log(gi->ctx, "offline: pass tier bought (536): +%d tokens (now %d)", add, st->profile->pass_tokens);
+                        profile_done(st, gi, "a pass tier");
+                    } else if (cid == 534 && st->profile) {
+                        if (!st->profile->pass_premium) { st->profile->gems -= 169; if (st->profile->gems < 0) st->profile->gems = 0; }
+                        st->profile->pass_premium = 1;
+                        st->cfg.pass_premium = 1;
+                        if (gi->log) gi->log(gi->ctx, "offline: Brawl Pass bought (534: %d, %d)", ca, cb);
+                        profile_done(st, gi, "the Brawl Pass");
+                    }
+                }
                 int pf[4];
                 if (bmsg_parse_pass_claim(p, len, pf)) {
                     /* fields: type (9 PREMIUM / 10 FREE, brawl_pass_cycle6.md), ?, season, tier = milestones.csv Goal_<type>_<season>_<tier> (run 60: 9 0 2 0 = PocoStarr) */
@@ -797,16 +938,85 @@ static int handle_send(bvb_state *st, const bvb_game_if *gi, void *msg) {
                         bv_bs s;
                         bs_init(&s);
                         int unit = 100;
-                        if (it[0].type >= 1000) {          /* cycle 6: a box reward -> open it like a bought box (unit = model) */
-                            int rt = it[0].type - 1000, bt = rt == 10 ? 3 : rt == 14 ? 1 : 2;
-                            unit = bmsg_box_unit(bt);
-                            ni = bmsg_box_roll(bt, (uint32_t)(pf[3] * 7919 + pf[0]), &st->cfg, st->cfg.box_coin_type, it);
-                            if (gi->log) gi->log(gi->ctx, "offline:   reward type %d = a box: opened as unit %d, %d coins", rt, unit, ni ? it[0].amount : 0);
+                        /* update 189b (user: a pin pack tier gave 1 coin, then crashed; run 262: item 1 = 1014 went to the client raw): EVERY box marker
+                         * (any position, not only the first) is opened and its rolled contents replace it; the other rewards of the tier are kept. */
+                        int pins_given = 0;   /* update 190b: the tier's box is only the fallback when the pin pack could not give pins */
+                        /* update 193 (user: Colette's pass tier opened a Big Box with Colette inside plus Big Box rewards): a box that comes AFTER a brawler or a
+                         * skin reward is the fallback too - given only when that brawler / skin is already owned (then the brawler / skin item is dropped). */
+                        {
+                            int prim = -1, box = -1;
+                            for (int q = 0; q < ni; q++) {
+                                if (prim < 0 && (it[q].type == 1 || it[q].type == 9)) prim = q;
+                                else if (prim >= 0 && box < 0 && it[q].type >= 1000 && it[q].type != 1021) box = q;
+                            }
+                            if (prim >= 0 && box >= 0) {
+                                int owned = it[prim].type == 1 ? (it[prim].brawler >= 0 && it[prim].brawler < 96 && st->cfg.br_has[it[prim].brawler])
+                                                               : (st->profile && it[prim].skin >= 0 && bv_profile_has_skin(st->profile, it[prim].skin));
+                                const char *kind = it[prim].type == 1 ? "brawler" : "skin";
+                                int drop = owned ? prim : box;
+                                for (int r = drop; r + 1 < ni; r++) it[r] = it[r + 1];
+                                ni--;
+                                if (gi->log) gi->log(gi->ctx, "offline:   tier reward: %s %s -> %s", kind, owned ? "already owned" : "new",
+                                                     owned ? "the fallback box instead" : "no fallback box");
+                            }
                         }
+                        for (int q = 0; q < ni; q++) {
+                            if (it[q].type < 1000) continue;
+                            if (it[q].type == 1021) {   /* update 190b (user): pin pack = 3 commons, the third one rare 25 % of the time; never epic */
+                                int packs = it[q].amount > 0 ? it[q].amount : 1;
+                                for (int r = q; r + 1 < ni; r++) it[r] = it[r + 1];
+                                ni--;
+                                q--;
+                                uint32_t x = (uint32_t)(pf[3] * 2654435761u) ^ (uint32_t)time(NULL);
+                                for (int k = 0; k < 3 * packs && ni < BMSG_BOX_MAX; k++) {
+                                    x = x * 1103515245u + 12345u;
+                                    int want = (k % 3 == 2 && (int)((x >> 16) % 100u) < 25) ? 1 : 0;
+                                    int cand[512], nc = 0;
+                                    for (int tries = 0; tries < 2 && !nc; tries++) {   /* none left of that rarity: the other one (common <-> rare) */
+                                        int rr = tries ? 1 - want : want;
+                                        for (int row = 0; row < 512 && st->cfg.pins_known; row++)
+                                            if (st->cfg.pin_rarity[row] == rr && !st->cfg.pin_owned[row]) cand[nc++] = row;
+                                    }
+                                    if (!nc) break;
+                                    x = x * 1103515245u + 12345u;
+                                    int row = cand[(x >> 16) % (uint32_t)nc];
+                                    st->cfg.pin_owned[row] = 1;
+                                    it[ni].type = 11; it[ni].amount = 1; it[ni].brawler = -1; it[ni].skin = -1; it[ni].card = row; ni++;
+                                    pins_given++;
+                                }
+                                if (gi->log) gi->log(gi->ctx, "offline:   reward type 21 = a pin pack: %d pins%s", pins_given, pins_given ? "" : " (all owned: the tier's box instead)");
+                                continue;
+                            }
+                            if (pins_given) {   /* the pin pack gave pins: drop the fallback box */
+                                for (int r = q; r + 1 < ni; r++) it[r] = it[r + 1];
+                                ni--;
+                                q--;
+                                continue;
+                            }
+                            int rt = it[q].type - 1000, bt = rt == 10 ? 3 : rt == 14 ? 1 : 2;
+                            bmsg_box_item bx[BMSG_BOX_MAX];
+                            int nb = bmsg_box_roll(bt, (uint32_t)(pf[3] * 7919 + pf[0] + q * 104729), &st->cfg, st->cfg.box_coin_type, bx);
+                            if (unit == 100) unit = bmsg_box_unit(bt);
+                            for (int r = q; r + 1 < ni; r++) it[r] = it[r + 1];   /* take the marker out */
+                            ni--;
+                            q--;
+                            for (int b2 = 0; b2 < nb; b2++) {
+                                int m = 0;
+                                while (m < ni && !(it[m].type == bx[b2].type && (bx[b2].type == st->cfg.box_coin_type || (bx[b2].type == 6 && it[m].brawler == bx[b2].brawler)))) m++;
+                                if (m < ni && (bx[b2].type == st->cfg.box_coin_type || bx[b2].type == 6)) it[m].amount += bx[b2].amount;
+                                else if (ni < BMSG_BOX_MAX) it[ni++] = bx[b2];
+                            }
+                            if (gi->log) gi->log(gi->ctx, "offline:   reward type %d = a box: opened as unit %d (%d items), tier now %d items", rt, bmsg_box_unit(bt), nb, ni);
+                        }
+                        for (int q = 0; q < ni; q++) if (it[q].type >= 1000) { it[q].type = st->cfg.box_coin_type; it[q].amount = 1; }   /* never send a marker */
                         bmsg_box_delivery_claim(&s, unit, it, ni, pf[0], pf[3] + 2, pf[2]);   /* cycle 6: the client marks the tier claimed */
                         if (!s.failed) gi->deliver(gi->ctx, BMSG_SERVER_COMMAND, 0, s.data, s.len);
                         bs_free(&s);
                         if (st->profile) {
+                            if (pf[0] == 6 && pf[3] > st->profile->road_claimed) {   /* update 195: a Trophy Road reward claimed */
+                                st->profile->road_claimed = pf[3];
+                                st->cfg.exp_level = pf[3] + 2;
+                            }
                             bv_profile_mark_claimed(st->profile, pf[0], pf[2], pf[3]);
                             profile_add_items(st, it, ni);
                             profile_done(st, gi, "a pass claim");
@@ -820,10 +1030,24 @@ static int handle_send(bvb_state *st, const bvb_game_if *gi, void *msg) {
                     int ni = bmsg_offer_items(oi, &st->cfg, it);
                     if (gi->log) gi->log(gi->ctx, "offline: offer %d bought: -> client 24111 / command 203, unit %d, %d item(s), first type %d amount %d skin row %d", oi,
                                          st->cfg.offer_unit, ni, ni ? it[0].type : -1, ni ? it[0].amount : 0, ni ? it[0].skin : -1);
+                    int bt = 0;
+                    uint32_t seed0 = 0;
+                    int nbox = bmsg_offer_boxes(oi, &st->cfg, &bt, &seed0);
+                    static bmsg_box_item units[8][BMSG_BOX_MAX];
+                    int ucnt[8], utype[8], nu = 0;
+                    if (nbox > 1) {   /* update 191 (user): every box of the offer is its own box (opened one after another), not one box with all rewards */
+                        for (int k = 0; k < nbox && k < 8; k++) {
+                            ucnt[nu] = bmsg_box_roll(bt, k == 0 ? seed0 : (uint32_t)(oi * 7919 + k * 104729), &st->cfg, st->cfg.box_coin_type, units[nu]);
+                            utype[nu] = bmsg_box_unit(bt);
+                            if (ucnt[nu] > 0) nu++;
+                        }
+                        if (gi->log) gi->log(gi->ctx, "offline: offer %d = %d boxes of type %d, delivered as %d separate boxes", oi, nbox, bt, nu);
+                    }
                     if (ni > 0) {
                         bv_bs s;
                         bs_init(&s);
-                        bmsg_box_delivery(&s, bmsg_offer_unit(oi, &st->cfg, st->cfg.offer_unit), it, ni);   /* cycle 6: box offers open as boxes */
+                        if (nu > 1) bmsg_box_delivery_units(&s, utype, (const bmsg_box_item (*)[BMSG_BOX_MAX])units, ucnt, nu);
+                        else bmsg_box_delivery(&s, bmsg_offer_unit(oi, &st->cfg, st->cfg.offer_unit), it, ni);   /* cycle 6: box offers open as boxes */
                         if (!s.failed) gi->deliver(gi->ctx, BMSG_SERVER_COMMAND, 0, s.data, s.len);
                         bs_free(&s);
                         if (st->profile) {       /* cycle 4: offer 0 = 15 gems (skin), offer 1 = 100 coins (power points) */
@@ -838,7 +1062,8 @@ static int handle_send(bvb_state *st, const bvb_game_if *gi, void *msg) {
                             /* update 103 (B13/B14): stable id for generated offers; the live mask too (a 24101 after a match showed it unbought) */
                             bv_profile_mark_bought(st->profile, st->day, (st->cfg.n_offers > 0 && oi < st->cfg.n_offers) ? bmsg_offer_id(&st->cfg.offers[oi]) : oi);
                             if (oi < BMSG_MAX_OFFERS) st->cfg.offer_bought_mask |= 1 << oi;
-                            profile_add_items(st, it, ni);
+                            if (nu > 1) for (int u = 0; u < nu; u++) profile_add_items(st, units[u], ucnt[u]);
+                            else profile_add_items(st, it, ni);
                             profile_done(st, gi, "an offer");
                         }
                     }

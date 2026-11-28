@@ -12,10 +12,18 @@ project(BrawlVita C ASM)
 include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 # One VPK per staged test build (m3-loader, then m4-offline). Title id: 4 letters + 5 digits.
-set(BV_STAGE "0.1 beta" CACHE STRING "stage label shown in LiveArea and the log")
+set(BV_STAGE "0.2 beta" CACHE STRING "stage label shown in LiveArea and the log")
 set(VITA_APP_NAME "BrawlVita")
 set(VITA_TITLEID "BRVT00001")
-set(VITA_VERSION "00.10")  # 0.1 beta
+set(VITA_VERSION "00.20")  # 0.2 beta
+# update 199 (user 2026-11-22): the dev app has its own title id and data folder (ux0:data/BrawlVitaDev; game files still from
+# ux0:data/BrawlVita), so the released version stays installed next to it. tools/docker_build.sh turns it on; release builds leave it off.
+option(BV_DEV_APP "dev app: title BRVT00002, data in ux0:data/BrawlVitaDev" OFF)
+if(BV_DEV_APP)
+  set(VITA_APP_NAME "BrawlVita Dev")
+  set(VITA_TITLEID "BRVT00002")
+  add_compile_definitions(BV_DATA_DIR="ux0:data/BrawlVitaDev")
+endif()
 
 set(KUBRIDGE_STUB "${CMAKE_SOURCE_DIR}/third_party/kubridge_stub/build/libkubridge_stub.a")
 if(NOT EXISTS "${KUBRIDGE_STUB}")
@@ -35,6 +43,7 @@ add_executable(brawlvita
   loader/bytestream.c
   loader/bmsg.c
   loader/offline_b.c
+  loader/update_check.c
   loader/passdata.c
   loader/profile.c
   loader/hook_b.c
@@ -92,6 +101,7 @@ target_link_libraries(brawlvita
   pthread m
   SceLibKernel_stub SceKernelThreadMgr_stub SceKernelModulemgr_stub SceProcessmgr_stub SceSysmem_stub
   SceIofilemgr_stub ScePower_stub SceAudio_stub
+  mbedtls mbedx509 mbedcrypto SceNet_stub SceNetCtl_stub   # update 196: loader/update_check.c (mbedTLS: SceHttp's TLS is too old for GitHub)
 )
 
 # UNSAFE: the loader allocates memory at fixed addresses through the kubridge kernel plugin.
